@@ -1,0 +1,149 @@
+"""Standalone physics-informed spatial & Empirical Bayes feature encoders (NumPy + SciPy only)."""
+
+from __future__ import annotations
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+EARTH_RADIUS_KM = 6371.0088
+
+
+def _to_unit_sphere(lat_deg: np.ndarray, lon_deg: np.ndarray) -> np.ndarray:
+    lat = np.radians(np.asarray(lat_deg, dtype=np.float64))
+    lon = np.radians(np.asarray(lon_deg, dtype=np.float64))
+    cl = np.cos(lat)
+    return np.column_stack([cl * np.cos(lon), cl * np.sin(lon), np.sin(lat)])
+
+
+class YukawaSpatialEncoder:
+    """
+    Exact spherical Haversine multi-scale Yukawa potential field & Kriging encoder.
+    Uses 3D unit-sphere chord cKDTree (O(N log N)) with strictly leave-self-out queries on fit.
+    """
+
+    def __init__(self, k_neighbors: int = 16, lambdas_km: tuple[float, ...] = (1.5, 6.0), eps_km: float = 0.08):
+        self.k_neighbors = int(k_neighbors)
+        self.lambdas_km = tuple(float(l) for l in lambdas_km)
+        self.eps_km = np.float32(eps_km)
+        self._tree: cKDTree | None = None
+        self._y_ref: np.ndarray | None = None
+        self._mass_ref: np.ndarray | None = None
+
+    def _compute_fields(self, dists_km: np.ndarray, idxs: np.ndarray) -> np.ndarray:
+        inv_d = np.float32(1.0) / (dists_km + self.eps_km)
+        y_nbr = self._y_ref[idxs]
+        m_nbr = self._mass_ref[idxs]
+        cols = []
+        for lam in self.lambdas_km:
+            w = np.exp(-dists_km * np.float32(1.0 / lam)) * inv_d * m_nbr
+            w_sum = w.sum(axis=1) + np.float32(1e-8)
+            krig = (w * y_nbr).sum(axis=1) / w_sum
+            cols.append(krig)
+            cols.append(np.log1p(w_sum))
+        return np.column_stack(cols).astype(np.float32)
+
+    def fit_transform(
+        self,
+        lat: np.ndarray,
+        lon: np.ndarray,
+        y: np.ndarray,
+        mass: np.ndarray | None = None,
+    ) -> np.ndarray:
+        xyz = _to_unit_sphere(lat, lon)
+        self._tree = cKDTree(xyz, leafsize=32)
+        self._y_ref = np.asarray(y, dtype=np.float32)
+        if mass is None:
+            self._mass_ref = np.ones(len(y), dtype=np.float32)
+        else:
+            self._mass_ref = np.float32(0.5) + np.log1p(np.clip(np.asarray(mass, dtype=np.float32), 0.0, None))
+
+        k = min(self.k_neighbors, len(y) - 1)
+        ch, idx = self._tree.query(xyz, k=k + 1, workers=-1)
+        d_km = (2.0 * EARTH_RADIUS_KM * np.arcsin(np.clip(ch[:, 1:] * 0.5, 0.0, 1.0))).astype(np.float32)
+        return self._compute_fields(d_km, idx[:, 1:])
+
+    def transform(self, lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
+        if self._tree is None:
+            raise RuntimeError("YukawaSpatialEncoder must be fit before transform().")
+        xyz = _to_unit_sphere(lat, lon)
+        k = min(self.k_neighbors, len(self._y_ref))
+        ch, idx = self._tree.query(xyz, k=k, workers=-1)
+        d_km = (2.0 * EARTH_RADIUS_KM * np.arcsin(np.clip(ch * 0.5, 0.0, 1.0))).astype(np.float32)
+        return self._compute_fields(d_km, idx)
+
+
+class HierarchicalEBEncoder:
+    """
+    Pure-NumPy Out-Of-Fold James-Stein Empirical Bayes shrinkage encoder (np.bincount).
+    Encodes arbitrary integer-coded or string categorical arrays in O(N).
+    """
+
+    def __init__(self, tau: float = 5.0, n_splits: int = 5, seed: int = 42):
+        self.tau = float(tau)
+        self.n_splits = int(n_splits)
+        self.seed = int(seed)
+        self._uniq: np.ndarray | None = None
+        self._tot_w: np.ndarray | None = None
+        self._tot_wy: np.ndarray | None = None
+        self._fallback: float = 0.0
+
+    def fit_transform(
+        self,
+        values: np.ndarray,
+        y: np.ndarray,
+        weights: np.ndarray | None = None,
+        prior: np.ndarray | float | None = None,
+    ) -> np.ndarray:
+        vals = np.asarray(values, dtype=str)
+        y32 = np.asarray(y, dtype=np.float32)
+        w32 = np.ones_like(y32) if weights is None else np.asarray(weights, dtype=np.float32)
+        uniq, codes = np.unique(vals, return_inverse=True)
+        n_bins = len(uniq)
+        wy = w32 * y32
+
+        tot_w = np.bincount(codes, weights=w32, minlength=n_bins).astype(np.float32)
+        tot_wy = np.bincount(codes, weights=wy, minlength=n_bins).astype(np.float32)
+
+        if prior is None:
+            g = float(np.average(y32, weights=w32))
+            p_arr = np.full(len(vals), g, dtype=np.float32)
+            self._fallback = g
+        elif np.isscalar(prior):
+            p_arr = np.full(len(vals), float(prior), dtype=np.float32)
+            self._fallback = float(prior)
+        else:
+            p_arr = np.asarray(prior, dtype=np.float32)
+            self._fallback = float(np.mean(p_arr))
+
+        rng = np.random.default_rng(self.seed)
+        fold_ids = rng.integers(0, self.n_splits, size=len(vals))
+        oof = np.empty(len(vals), dtype=np.float32)
+        for f in range(self.n_splits):
+            m = fold_ids == f
+            vc = codes[m]
+            vw = np.bincount(vc, weights=w32[m], minlength=n_bins)
+            vwy = np.bincount(vc, weights=wy[m], minlength=n_bins)
+            oof[m] = (tot_wy[vc] - vwy[vc] + self.tau * p_arr[m]) / (tot_w[vc] - vw[vc] + self.tau)
+
+        self._uniq = uniq
+        self._tot_w = tot_w
+        self._tot_wy = tot_wy
+        return oof
+
+    def transform(self, values: np.ndarray, prior: np.ndarray | float | None = None) -> np.ndarray:
+        if self._uniq is None:
+            raise RuntimeError("HierarchicalEBEncoder must be fit before transform().")
+        vals = np.asarray(values, dtype=str)
+        n_u = len(self._uniq)
+        idx = np.clip(np.searchsorted(self._uniq, vals), 0, max(n_u - 1, 0))
+        matched = (n_u > 0) & (self._uniq[idx] == vals)
+        if prior is None:
+            p_arr = np.full(len(vals), self._fallback, dtype=np.float32)
+        elif np.isscalar(prior):
+            p_arr = np.full(len(vals), float(prior), dtype=np.float32)
+        else:
+            p_arr = np.asarray(prior, dtype=np.float32)
+
+        fw = np.where(matched, self._tot_w[idx], 0.0).astype(np.float32)
+        fwy = np.where(matched, self._tot_wy[idx], 0.0).astype(np.float32)
+        return (fwy + self.tau * p_arr) / (fw + self.tau)
