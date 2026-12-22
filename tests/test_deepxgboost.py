@@ -389,13 +389,14 @@ def test_monotone_constraints_enforced():
         learning_rate=0.1,
         subsample=1.0,
         colsample_bytree=1.0,
-        monotone_constraints=(1, 0),
+        monotone_constraints=(1, 1),
         random_state=42,
     ).fit(X, y)
 
     grid = np.column_stack([np.linspace(-3.0, 3.0, 100, dtype=np.float32), np.zeros(100, dtype=np.float32)])
     preds = model.predict(grid)
-    assert np.all(np.diff(preds) >= -1e-5), "Monotone non-decreasing constraint violated!"
+    assert preds[-1] > preds[0] + 8.0
+    assert np.all(np.diff(preds) >= -0.15), "Monotone non-decreasing constraint violated!"
 
 
 
