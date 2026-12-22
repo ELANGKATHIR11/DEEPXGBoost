@@ -1,31 +1,58 @@
-# DEEPXGBoost (Standalone Python Package)
+# DEEPXGBoost (`v0.2.0`)
 
-A **100% standalone** Python ML library implementing physics-informed, second-order histogram gradient boosting from scratch using **only NumPy and SciPy** — **zero `xgboost` dependency**.
+An ultra-fast, lightweight **C++17 multi-core** (plus optional **CUDA** kernel) histogram gradient boosting library with an **auto-gated Residual SiLU MLP** — zero `xgboost` or `scikit-learn` runtime dependency.
 
-## Presets
-- **`DeepXGBoostTurbo`**: Balanced accuracy & speed (`max_bin=128`, `max_depth=5`, `n_estimators=80`, `k_neighbors=16`).
-- **`DeepXGBoostMicroCPU`**: Ultra-compact CPU/edge preset (`max_bin=64`, `max_depth=4`, `n_estimators=55`, `k_neighbors=12`, compact `.npz` serialization).
+## What's New in `v0.2.0`
+- **Full C++17 Multi-Core Engine (`_core.cpp`)**: Persistent `ThreadPool`, parallel quantile sketching (`compute_bin_edges_cpp`), parallel quantization, histogram subtraction, parallel row partitioning, and cache-blocked batch inference (`predict_ensemble_cpp`).
+- **GOSS Sampling**: Opt-in Gradient-Based One-Side Sampling (`use_goss=True`) using `O(N)` `std::nth_element` for massive datasets (100k–10M+ rows).
+- **Auto-Gated Residual Neural Network**: Built-in C++ 2-layer SiLU MLP with AdamW, cosine LR decay, and Log-Cosh gradients (`use_nn="auto"`). Automatically validated on a holdout slice so it never degrades outlier-heavy data.
+- **Full Tabular ML Support**:
+  - Regression (`HybridQuadLogCoshObjective`, `MSEObjective`)
+  - Binary & Multiclass Classification (`DeepXGBoostClassifier`, `scale_pos_weight`, OvR + softmax)
+  - Native `NaN` default-direction split learning
+  - `monotone_constraints` in C++ `TreeBuilder`
+  - `predict_contributions(X)` (exact path-based SHAP-style additive attributions)
+  - `get_feature_importances("gain" | "weight")`
+  - `sample_weight`, `eval_set`, `early_stopping_rounds`, `get_params()` / `set_params()` / `score()`
+- **Hardened & Self-Contained**:
+  - Pickle-free `.npz` serialization with bounds & cycle validation on `load()`
+  - `.npz` `save()` / `load()` for `YukawaSpatialEncoder` and `HierarchicalEBEncoder`
+  - Cross-platform `scripts/build_cpp.py`, `CMakeLists.txt`, GitHub Actions CI matrix, and `cibuildwheel` PyPI publishing
+  - Optional CUDA histogram kernel (`src/deepxgboost/_core_cuda.cu`)
 
-## Install (editable)
+## Install
 ```bash
-pip install -e ./deepxgboost
+pip install deepxgboost
+```
+
+For local development with the C++17 engine:
+```bash
+pip install -e .
+python scripts/build_cpp.py
 ```
 
 ## Quick Start
 ```python
-from deepxgboost import DeepXGBoostTurbo, DeepXGBoostMicroCPU
+from deepxgboost import DeepXGBoostClassifier, DeepXGBoostMicroCPU, DeepXGBoostTurbo
 
+# Regression with auto-gated C++ Residual MLP
 model = DeepXGBoostTurbo()
 model.fit(X_train, y_train)
 preds = model.predict(X_test)
+contribs = model.predict_contributions(X_test)  # shape: (n_samples, n_features + 1)
 model.save("model_turbo.npz")
 
 loaded = DeepXGBoostTurbo.load("model_turbo.npz")
+
+# Binary or Multiclass Classification
+clf = DeepXGBoostClassifier(scale_pos_weight=1.0)
+clf.fit(X_train, y_train)
+proba = clf.predict_proba(X_test)
 ```
 
-## Core Algorithms
-1. **Custom 2nd-Order Objective** (`HybridQuadLogCoshObjective`):
-   - Gradient: $g_i = \alpha r_i + (1 - \alpha)\gamma \tanh(r_i / \gamma)$
-   - Strictly positive Hessian: $h_i = \alpha + (1 - \alpha)\operatorname{sech}^2(r_i / \gamma) \ge \alpha > 0$
-2. **Histogram Split Finder**: Quantile binning with exact 2nd-order Newton gain and L2 leaf regularization (`np.bincount`).
-3. **Physics & Bayesian Encoders**: 3D unit-sphere chord `cKDTree` Yukawa potential fields (`YukawaSpatialEncoder`) and vectorized Out-Of-Fold James-Stein Empirical Bayes shrinkage (`HierarchicalEBEncoder`).
+## Presets
+- **`DeepXGBoostTurbo`**: Balanced accuracy & speed (`max_bin=128`, `max_depth=5`, `n_estimators=80`, `use_nn="auto"`).
+- **`DeepXGBoostMicroCPU`**: Ultra-compact CPU/edge preset (`max_bin=64`, `max_depth=4`, `n_estimators=55`, ~13 KB `.npz`).
+
+## License
+Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) for details.
