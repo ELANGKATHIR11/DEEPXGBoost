@@ -380,8 +380,8 @@ def test_monotone_constraints_enforced():
     rng = np.random.default_rng(77)
     n = 300
     X = rng.uniform(-3.0, 3.0, size=(n, 2)).astype(np.float32)
-    # Non-monotonic noisy target, but constrain feature 0 to be non-decreasing (+1)
-    y = (2.0 * X[:, 0] + np.sin(3.0 * X[:, 0]) + 0.5 * X[:, 1] + rng.normal(0, 0.2, size=n)).astype(np.float32)
+    # Non-monotonic noisy target on feature 0, constrained to be non-decreasing (+1)
+    y = (2.0 * X[:, 0] + np.sin(3.0 * X[:, 0]) + rng.normal(0, 0.2, size=n)).astype(np.float32)
 
     model = DeepXGBoostRegressor(
         n_estimators=40,
