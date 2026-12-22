@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 from scipy.spatial import cKDTree
 
@@ -26,10 +28,13 @@ class YukawaSpatialEncoder:
         self.lambdas_km = tuple(float(l) for l in lambdas_km)
         self.eps_km = np.float32(eps_km)
         self._tree: cKDTree | None = None
+        self._xyz_ref: np.ndarray | None = None
         self._y_ref: np.ndarray | None = None
         self._mass_ref: np.ndarray | None = None
 
     def _compute_fields(self, dists_km: np.ndarray, idxs: np.ndarray) -> np.ndarray:
+        if self._y_ref is None or self._mass_ref is None:
+            raise RuntimeError("YukawaSpatialEncoder must be fit before computing fields.")
         inv_d = np.float32(1.0) / (dists_km + self.eps_km)
         y_nbr = self._y_ref[idxs]
         m_nbr = self._mass_ref[idxs]
@@ -49,27 +54,74 @@ class YukawaSpatialEncoder:
         y: np.ndarray,
         mass: np.ndarray | None = None,
     ) -> np.ndarray:
+        n = len(y)
+        if n < 2:
+            raise ValueError(f"YukawaSpatialEncoder requires at least 2 samples, got {n}.")
         xyz = _to_unit_sphere(lat, lon)
+        self._xyz_ref = xyz
         self._tree = cKDTree(xyz, leafsize=32)
         self._y_ref = np.asarray(y, dtype=np.float32)
         if mass is None:
-            self._mass_ref = np.ones(len(y), dtype=np.float32)
+            self._mass_ref = np.ones(n, dtype=np.float32)
         else:
             self._mass_ref = np.float32(0.5) + np.log1p(np.clip(np.asarray(mass, dtype=np.float32), 0.0, None))
 
-        k = min(self.k_neighbors, len(y) - 1)
+        k = min(self.k_neighbors, n - 1)
         ch, idx = self._tree.query(xyz, k=k + 1, workers=-1)
-        d_km = (2.0 * EARTH_RADIUS_KM * np.arcsin(np.clip(ch[:, 1:] * 0.5, 0.0, 1.0))).astype(np.float32)
-        return self._compute_fields(d_km, idx[:, 1:])
+        if ch.ndim == 1:
+            ch = ch[:, None]
+            idx = idx[:, None]
+
+        # Strictly exclude self even when duplicate coordinates tie at distance 0
+        row_ids = np.arange(n)[:, None]
+        is_self = idx == row_ids
+        has_self = np.any(is_self, axis=1)
+        # Drop self where present, otherwise drop the farthest (last) neighbor
+        drop_col = np.where(has_self, np.argmax(is_self, axis=1), k)
+        keep_mask = np.arange(k + 1)[None, :] != drop_col[:, None]
+        ch_lso = ch[keep_mask].reshape(n, k)
+        idx_lso = idx[keep_mask].reshape(n, k)
+
+        d_km = (2.0 * EARTH_RADIUS_KM * np.arcsin(np.clip(ch_lso * 0.5, 0.0, 1.0))).astype(np.float32)
+        return self._compute_fields(d_km, idx_lso)
 
     def transform(self, lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
-        if self._tree is None:
+        if self._tree is None or self._y_ref is None:
             raise RuntimeError("YukawaSpatialEncoder must be fit before transform().")
         xyz = _to_unit_sphere(lat, lon)
         k = min(self.k_neighbors, len(self._y_ref))
         ch, idx = self._tree.query(xyz, k=k, workers=-1)
         d_km = (2.0 * EARTH_RADIUS_KM * np.arcsin(np.clip(ch * 0.5, 0.0, 1.0))).astype(np.float32)
         return self._compute_fields(d_km, idx)
+
+    def save(self, path: str | Path) -> None:
+        """Saves fitted encoder to a pickle-free .npz archive."""
+        if self._xyz_ref is None or self._y_ref is None or self._mass_ref is None:
+            raise RuntimeError("Cannot save an unfitted YukawaSpatialEncoder.")
+        np.savez_compressed(
+            str(path),
+            meta=np.array([self.k_neighbors, float(self.eps_km)], dtype=np.float32),
+            lambdas_km=np.asarray(self.lambdas_km, dtype=np.float32),
+            xyz_ref=self._xyz_ref,
+            y_ref=self._y_ref,
+            mass_ref=self._mass_ref,
+        )
+
+    @classmethod
+    def load(cls, path: str | Path) -> YukawaSpatialEncoder:
+        """Loads a saved .npz YukawaSpatialEncoder archive (zero pickle)."""
+        with np.load(str(path), allow_pickle=False) as data:
+            k_nbr, eps_km = data["meta"].tolist()
+            lambdas = tuple(float(v) for v in data["lambdas_km"].tolist())
+            xyz_ref = np.asarray(data["xyz_ref"], dtype=np.float64)
+            y_ref = np.asarray(data["y_ref"], dtype=np.float32)
+            mass_ref = np.asarray(data["mass_ref"], dtype=np.float32)
+        enc = cls(k_neighbors=int(k_nbr), lambdas_km=lambdas, eps_km=float(eps_km))
+        enc._xyz_ref = xyz_ref
+        enc._y_ref = y_ref
+        enc._mass_ref = mass_ref
+        enc._tree = cKDTree(xyz_ref, leafsize=32)
+        return enc
 
 
 class HierarchicalEBEncoder:
@@ -131,12 +183,10 @@ class HierarchicalEBEncoder:
         return oof
 
     def transform(self, values: np.ndarray, prior: np.ndarray | float | None = None) -> np.ndarray:
-        if self._uniq is None:
+        if self._uniq is None or self._tot_w is None or self._tot_wy is None:
             raise RuntimeError("HierarchicalEBEncoder must be fit before transform().")
         vals = np.asarray(values, dtype=str)
         n_u = len(self._uniq)
-        idx = np.clip(np.searchsorted(self._uniq, vals), 0, max(n_u - 1, 0))
-        matched = (n_u > 0) & (self._uniq[idx] == vals)
         if prior is None:
             p_arr = np.full(len(vals), self._fallback, dtype=np.float32)
         elif np.isscalar(prior):
@@ -144,6 +194,38 @@ class HierarchicalEBEncoder:
         else:
             p_arr = np.asarray(prior, dtype=np.float32)
 
+        if n_u == 0:
+            return p_arr.astype(np.float32, copy=True)
+
+        idx = np.clip(np.searchsorted(self._uniq, vals), 0, n_u - 1)
+        matched = self._uniq[idx] == vals
         fw = np.where(matched, self._tot_w[idx], 0.0).astype(np.float32)
         fwy = np.where(matched, self._tot_wy[idx], 0.0).astype(np.float32)
         return (fwy + self.tau * p_arr) / (fw + self.tau)
+
+    def save(self, path: str | Path) -> None:
+        """Saves fitted encoder to a pickle-free .npz archive."""
+        if self._uniq is None or self._tot_w is None or self._tot_wy is None:
+            raise RuntimeError("Cannot save an unfitted HierarchicalEBEncoder.")
+        np.savez_compressed(
+            str(path),
+            meta=np.array([self.tau, float(self.n_splits), float(self.seed), self._fallback], dtype=np.float64),
+            uniq=self._uniq,
+            tot_w=self._tot_w,
+            tot_wy=self._tot_wy,
+        )
+
+    @classmethod
+    def load(cls, path: str | Path) -> HierarchicalEBEncoder:
+        """Loads a saved .npz HierarchicalEBEncoder archive (zero pickle)."""
+        with np.load(str(path), allow_pickle=False) as data:
+            tau, n_splits, seed, fallback = data["meta"].tolist()
+            uniq = np.asarray(data["uniq"])
+            tot_w = np.asarray(data["tot_w"], dtype=np.float32)
+            tot_wy = np.asarray(data["tot_wy"], dtype=np.float32)
+        enc = cls(tau=float(tau), n_splits=int(n_splits), seed=int(seed))
+        enc._uniq = uniq
+        enc._tot_w = tot_w
+        enc._tot_wy = tot_wy
+        enc._fallback = float(fallback)
+        return enc

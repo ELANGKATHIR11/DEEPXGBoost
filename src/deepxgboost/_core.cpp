@@ -1,0 +1,1335 @@
+// Full C++17 DEEPXGBoost Engine:
+//   - Feature quantization (quantize_features_cpp)
+//   - Built-in 2nd-order objectives (HybridQuadLogCosh, MSE, BinaryLogLoss)
+//   - Full boosting loop with subsampling, early stopping, histogram subtraction (fit_ensemble_cpp)
+//   - Single-tree fit & predict (fit_hist_tree_cpp, predict_tree_cpp)
+//   - Full ensemble batch inference (predict_ensemble_cpp)
+// Zero external dependencies; exposes a flat extern "C" ABI for ctypes.
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <random>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#define DXGB_API extern "C" __declspec(dllexport)
+#else
+#define DXGB_API extern "C" __attribute__((visibility("default")))
+#endif
+
+namespace {
+
+constexpr uint8_t NAN_BIN = 255;
+
+// Lightweight persistent C++17 ThreadPool (zero per-call thread spawn overhead)
+class ThreadPool {
+public:
+    explicit ThreadPool(int32_t n_threads) {
+        int32_t hw = static_cast<int32_t>(std::thread::hardware_concurrency());
+        if (hw <= 0) hw = 4;
+        n_threads_ = (n_threads > 0) ? std::min(n_threads, hw) : hw;
+        if (n_threads_ < 1) n_threads_ = 1;
+        workers_.reserve(n_threads_ - 1);
+        for (int32_t t = 1; t < n_threads_; ++t) {
+            workers_.emplace_back([this, t]() { worker_loop(t); });
+        }
+    }
+
+    ~ThreadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++gen_;
+        }
+        cv_start_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+    }
+
+    int32_t num_threads() const { return n_threads_; }
+
+    void parallel_for(int32_t n_tasks, const std::function<void(int32_t)>& fn) {
+        if (n_threads_ <= 1 || n_tasks <= 1) {
+            for (int32_t i = 0; i < n_tasks; ++i) fn(i);
+            return;
+        }
+        int32_t active = std::min(n_threads_, n_tasks);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            task_fn_ = &fn;
+            n_tasks_ = n_tasks;
+            next_task_.store(0, std::memory_order_relaxed);
+            active_workers_ = active - 1;
+            remaining_ = active - 1;
+            ++gen_;
+        }
+        cv_start_.notify_all();
+
+        // Main thread participates as worker 0
+        run_tasks();
+
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [this]() { return remaining_ == 0; });
+    }
+
+private:
+    void run_tasks() {
+        while (true) {
+            int32_t idx = next_task_.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= n_tasks_) break;
+            (*task_fn_)(idx);
+        }
+    }
+
+    void worker_loop(int32_t tid) {
+        uint64_t my_gen = 0;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_start_.wait(lk, [this, my_gen]() { return gen_ != my_gen; });
+                if (stop_) return;
+                my_gen = gen_;
+                if (tid > active_workers_) continue;
+            }
+            run_tasks();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (--remaining_ == 0) {
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    int32_t n_threads_ = 1;
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::condition_variable cv_start_;
+    std::condition_variable cv_done_;
+    const std::function<void(int32_t)>* task_fn_ = nullptr;
+    int32_t n_tasks_ = 0;
+    std::atomic<int32_t> next_task_{0};
+    int32_t active_workers_ = 0;
+    int32_t remaining_ = 0;
+    uint64_t gen_ = 0;
+    bool stop_ = false;
+};
+
+inline ThreadPool& global_pool() {
+    static ThreadPool pool(0);
+    return pool;
+}
+
+inline double soft_threshold(double g, double reg_alpha) {
+    if (reg_alpha <= 0.0) return g;
+    if (g > reg_alpha) return g - reg_alpha;
+    if (g < -reg_alpha) return g + reg_alpha;
+    return 0.0;
+}
+
+inline double calc_score(double g, double h, double reg_lambda, double reg_alpha) {
+    double ge = soft_threshold(g, reg_alpha);
+    return (ge * ge) / (h + reg_lambda);
+}
+
+inline float calc_leaf_weight(double g, double h, double reg_lambda, double reg_alpha) {
+    double ge = soft_threshold(g, reg_alpha);
+    if (ge == 0.0) return 0.0f;
+    return static_cast<float>(-ge / (h + reg_lambda));
+}
+
+inline void compute_grad_hess(
+    int32_t obj_type,  // 0=quad_logcosh, 1=mse, 2=binary_logloss
+    float alpha,
+    float gamma_lc,
+    const float* y,
+    const float* preds,
+    const float* sw,
+    int32_t n_samples,
+    float* grad,
+    float* hess
+) {
+    if (obj_type == 1) {  // MSE
+        for (int32_t i = 0; i < n_samples; ++i) {
+            float g = preds[i] - y[i];
+            float h = 1.0f;
+            if (sw != nullptr) {
+                float w = sw[i];
+                g *= w;
+                h *= w;
+            }
+            grad[i] = g;
+            hess[i] = h;
+        }
+    } else if (obj_type == 2) {  // BinaryLogLoss
+        for (int32_t i = 0; i < n_samples; ++i) {
+            float z = std::max(-30.0f, std::min(30.0f, preds[i]));
+            float p = 1.0f / (1.0f + std::exp(-z));
+            float g = p - y[i];
+            float h = std::max(p * (1.0f - p), 1e-6f);
+            if (sw != nullptr) {
+                float w = sw[i];
+                g *= w;
+                h *= w;
+            }
+            grad[i] = g;
+            hess[i] = h;
+        }
+    } else {  // HybridQuadLogCosh
+        float inv_g = 1.0f / gamma_lc;
+        float oma = 1.0f - alpha;
+        float oma_g = oma * gamma_lc;
+        for (int32_t i = 0; i < n_samples; ++i) {
+            float r = preds[i] - y[i];
+            float th = std::tanh(r * inv_g);
+            float g = alpha * r + oma_g * th;
+            float h = alpha + oma * (1.0f - th * th);
+            if (sw != nullptr) {
+                float w = sw[i];
+                g *= w;
+                h *= w;
+            }
+            grad[i] = g;
+            hess[i] = h;
+        }
+    }
+}
+
+inline double compute_eval_loss(const float* y, const float* raw_pred, int32_t n, int32_t is_binary) {
+    double acc = 0.0;
+    if (is_binary) {
+        for (int32_t i = 0; i < n; ++i) {
+            double z = std::max(-30.0, std::min(30.0, static_cast<double>(raw_pred[i])));
+            double p = 1.0 / (1.0 + std::exp(-z));
+            p = std::max(1e-7, std::min(1.0 - 1e-7, p));
+            double yi = static_cast<double>(y[i]);
+            acc += -(yi * std::log(p) + (1.0 - yi) * std::log(1.0 - p));
+        }
+        return acc / static_cast<double>(n);
+    } else {
+        for (int32_t i = 0; i < n; ++i) {
+            double d = static_cast<double>(y[i]) - static_cast<double>(raw_pred[i]);
+            acc += d * d;
+        }
+        return std::sqrt(acc / static_cast<double>(n));
+    }
+}
+
+struct HistBuffer {
+    std::vector<double> G;
+    std::vector<double> H;
+    std::vector<double> G_nan;
+    std::vector<double> H_nan;
+};
+
+struct TreeBuilder {
+    const uint8_t* X_q;
+    int32_t n_samples;
+    int32_t n_features;
+    const float* grad;
+    const float* hess;
+    const float* bin_edges;
+    const int32_t* bin_offsets;
+    const int32_t* feat_indices;
+    int32_t n_cand_feats;
+    int32_t max_depth;
+    double min_child_weight;
+    double reg_lambda;
+    double reg_alpha;
+    double gamma;
+    const int32_t* monotone_constraints = nullptr;  // nullable; size n_features (-1, 0, +1)
+
+    std::vector<int32_t> hist_offsets;
+    int32_t total_bins = 0;
+    std::vector<int32_t> idx;
+    std::vector<int32_t> idx_tmp;
+
+    int32_t* out_feature;
+    float* out_threshold;
+    int32_t* out_left;
+    int32_t* out_right;
+    float* out_value;
+    uint8_t* out_default_left;
+    float* out_gain;
+    float* train_leaf_out;
+    int32_t n_nodes = 0;
+
+    void init_hist_layout() {
+        hist_offsets.resize(n_cand_feats + 1);
+        hist_offsets[0] = 0;
+        for (int32_t cf = 0; cf < n_cand_feats; ++cf) {
+            int32_t f = feat_indices[cf];
+            int32_t n_e = bin_offsets[f + 1] - bin_offsets[f];
+            int32_t n_bins = (n_e > 0) ? (n_e + 1) : 0;
+            hist_offsets[cf + 1] = hist_offsets[cf] + n_bins;
+        }
+        total_bins = hist_offsets[n_cand_feats];
+    }
+
+    void build_hist(int32_t start, int32_t end, HistBuffer& hb) const {
+        hb.G.assign(total_bins, 0.0);
+        hb.H.assign(total_bins, 0.0);
+        hb.G_nan.assign(n_cand_feats, 0.0);
+        hb.H_nan.assign(n_cand_feats, 0.0);
+
+        int32_t count = end - start;
+        ThreadPool& pool = global_pool();
+        int32_t n_thr = pool.num_threads();
+
+        if (n_thr > 1 && count >= 4096) {
+            int32_t n_chunks = std::min(n_thr, (count + 2047) / 2048);
+            std::vector<HistBuffer> locals(n_chunks);
+            int32_t chunk_sz = (count + n_chunks - 1) / n_chunks;
+
+            pool.parallel_for(n_chunks, [&](int32_t c) {
+                int32_t cs = start + c * chunk_sz;
+                int32_t ce = std::min(end, cs + chunk_sz);
+                HistBuffer& lhb = locals[c];
+                lhb.G.assign(total_bins, 0.0);
+                lhb.H.assign(total_bins, 0.0);
+                lhb.G_nan.assign(n_cand_feats, 0.0);
+                lhb.H_nan.assign(n_cand_feats, 0.0);
+                for (int32_t p = cs; p < ce; ++p) {
+                    int32_t row = idx[p];
+                    double g = static_cast<double>(grad[row]);
+                    double h = static_cast<double>(hess[row]);
+                    const uint8_t* x_row = X_q + static_cast<size_t>(row) * n_features;
+                    for (int32_t cf = 0; cf < n_cand_feats; ++cf) {
+                        int32_t off = hist_offsets[cf];
+                        if (hist_offsets[cf + 1] == off) continue;
+                        uint8_t b = x_row[feat_indices[cf]];
+                        if (b == NAN_BIN) {
+                            lhb.G_nan[cf] += g;
+                            lhb.H_nan[cf] += h;
+                        } else {
+                            lhb.G[off + b] += g;
+                            lhb.H[off + b] += h;
+                        }
+                    }
+                }
+            });
+
+            for (int32_t c = 0; c < n_chunks; ++c) {
+                for (int32_t i = 0; i < total_bins; ++i) {
+                    hb.G[i] += locals[c].G[i];
+                    hb.H[i] += locals[c].H[i];
+                }
+                for (int32_t cf = 0; cf < n_cand_feats; ++cf) {
+                    hb.G_nan[cf] += locals[c].G_nan[cf];
+                    hb.H_nan[cf] += locals[c].H_nan[cf];
+                }
+            }
+            return;
+        }
+
+        for (int32_t p = start; p < end; ++p) {
+            int32_t row = idx[p];
+            double g = static_cast<double>(grad[row]);
+            double h = static_cast<double>(hess[row]);
+            const uint8_t* x_row = X_q + static_cast<size_t>(row) * n_features;
+            for (int32_t cf = 0; cf < n_cand_feats; ++cf) {
+                int32_t off = hist_offsets[cf];
+                if (hist_offsets[cf + 1] == off) continue;
+                uint8_t b = x_row[feat_indices[cf]];
+                if (b == NAN_BIN) {
+                    hb.G_nan[cf] += g;
+                    hb.H_nan[cf] += h;
+                } else {
+                    hb.G[off + b] += g;
+                    hb.H[off + b] += h;
+                }
+            }
+        }
+    }
+
+    void subtract_hist(const HistBuffer& parent, const HistBuffer& child, HistBuffer& out) const {
+        out.G.resize(total_bins);
+        out.H.resize(total_bins);
+        out.G_nan.resize(n_cand_feats);
+        out.H_nan.resize(n_cand_feats);
+        for (int32_t i = 0; i < total_bins; ++i) {
+            out.G[i] = parent.G[i] - child.G[i];
+            out.H[i] = parent.H[i] - child.H[i];
+        }
+        for (int32_t cf = 0; cf < n_cand_feats; ++cf) {
+            out.G_nan[cf] = parent.G_nan[cf] - child.G_nan[cf];
+            out.H_nan[cf] = parent.H_nan[cf] - child.H_nan[cf];
+        }
+    }
+
+    int32_t build_node(
+        int32_t start,
+        int32_t end,
+        int32_t depth,
+        HistBuffer* hists,
+        double G_tot,
+        double H_tot,
+        float lower_bound = -std::numeric_limits<float>::infinity(),
+        float upper_bound = std::numeric_limits<float>::infinity()
+    ) {
+        int32_t node_id = n_nodes++;
+        out_feature[node_id] = -1;
+        out_threshold[node_id] = 0.0f;
+        out_left[node_id] = -1;
+        out_right[node_id] = -1;
+        out_default_left[node_id] = 1;
+        out_gain[node_id] = 0.0f;
+
+        float leaf_val = calc_leaf_weight(G_tot, H_tot, reg_lambda, reg_alpha);
+        if (leaf_val < lower_bound) leaf_val = lower_bound;
+        if (leaf_val > upper_bound) leaf_val = upper_bound;
+        out_value[node_id] = leaf_val;
+
+        int32_t count = end - start;
+        if (depth >= max_depth || count < 2 || H_tot < 2.0 * min_child_weight) {
+            if (train_leaf_out != nullptr) {
+                for (int32_t p = start; p < end; ++p) {
+                    train_leaf_out[idx[p]] = leaf_val;
+                }
+            }
+            return node_id;
+        }
+
+        HistBuffer local_hist;
+        if (hists == nullptr) {
+            build_hist(start, end, local_hist);
+            hists = &local_hist;
+        }
+
+        double base_score = calc_score(G_tot, H_tot, reg_lambda, reg_alpha);
+        double best_gain = gamma;
+        int32_t best_feat = -1;
+        int32_t best_bin = -1;
+        uint8_t best_def_left = 1;
+        double best_G_l = 0.0, best_H_l = 0.0, best_G_r = 0.0, best_H_r = 0.0;
+
+        for (int32_t cf = 0; cf < n_cand_feats; ++cf) {
+            int32_t off = hist_offsets[cf];
+            int32_t n_bins = hist_offsets[cf + 1] - off;
+            if (n_bins < 2) continue;
+
+            double G_nan = hists->G_nan[cf];
+            double H_nan = hists->H_nan[cf];
+            bool has_nan = H_nan > 0.0;
+            double G_fin_tot = G_tot - G_nan;
+            double H_fin_tot = H_tot - H_nan;
+
+            double GL_fin = 0.0;
+            double HL_fin = 0.0;
+            int32_t f = feat_indices[cf];
+            int32_t mc = (monotone_constraints != nullptr) ? monotone_constraints[f] : 0;
+
+            for (int32_t b = 0; b < n_bins - 1; ++b) {
+                GL_fin += hists->G[off + b];
+                HL_fin += hists->H[off + b];
+                double GR_fin = G_fin_tot - GL_fin;
+                double HR_fin = H_fin_tot - HL_fin;
+
+                double HL_r = HL_fin;
+                double HR_r = HR_fin + H_nan;
+                if (HL_r >= min_child_weight && HR_r >= min_child_weight) {
+                    double gl_r = GL_fin;
+                    double gr_r = GR_fin + G_nan;
+                    bool ok_mc = true;
+                    if (mc != 0) {
+                        float wl = calc_leaf_weight(gl_r, HL_r, reg_lambda, reg_alpha);
+                        float wr = calc_leaf_weight(gr_r, HR_r, reg_lambda, reg_alpha);
+                        if ((mc > 0 && wl > wr) || (mc < 0 && wl < wr)) ok_mc = false;
+                    }
+                    if (ok_mc) {
+                        double gain_r = 0.5 * (calc_score(gl_r, HL_r, reg_lambda, reg_alpha) +
+                                               calc_score(gr_r, HR_r, reg_lambda, reg_alpha) - base_score);
+                        if (gain_r > best_gain) {
+                            best_gain = gain_r;
+                            best_feat = f;
+                            best_bin = b;
+                            best_def_left = 0;
+                            best_G_l = gl_r; best_H_l = HL_r;
+                            best_G_r = gr_r; best_H_r = HR_r;
+                        }
+                    }
+                }
+
+                if (has_nan) {
+                    double HL_l = HL_fin + H_nan;
+                    double HR_l = HR_fin;
+                    if (HL_l >= min_child_weight && HR_l >= min_child_weight) {
+                        double gl_l = GL_fin + G_nan;
+                        double gr_l = GR_fin;
+                        bool ok_mc = true;
+                        if (mc != 0) {
+                            float wl = calc_leaf_weight(gl_l, HL_l, reg_lambda, reg_alpha);
+                            float wr = calc_leaf_weight(gr_l, HR_l, reg_lambda, reg_alpha);
+                            if ((mc > 0 && wl > wr) || (mc < 0 && wl < wr)) ok_mc = false;
+                        }
+                        if (ok_mc) {
+                            double gain_l = 0.5 * (calc_score(gl_l, HL_l, reg_lambda, reg_alpha) +
+                                                   calc_score(gr_l, HR_l, reg_lambda, reg_alpha) - base_score);
+                            if (gain_l > best_gain) {
+                                best_gain = gain_l;
+                                best_feat = f;
+                                best_bin = b;
+                                best_def_left = 1;
+                                best_G_l = gl_l; best_H_l = HL_l;
+                                best_G_r = gr_l; best_H_r = HR_l;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (best_feat == -1) {
+            if (train_leaf_out != nullptr) {
+                for (int32_t p = start; p < end; ++p) {
+                    train_leaf_out[idx[p]] = leaf_val;
+                }
+            }
+            return node_id;
+        }
+
+        int32_t mid = start;
+        ThreadPool& pool = global_pool();
+        if (pool.num_threads() > 1 && count >= 16384) {
+            if (static_cast<int32_t>(idx_tmp.size()) < n_samples) idx_tmp.resize(n_samples);
+            int32_t n_chunks = std::min(pool.num_threads(), (count + 4095) / 4096);
+            int32_t chunk_sz = (count + n_chunks - 1) / n_chunks;
+            std::vector<int32_t> l_counts(n_chunks, 0);
+            std::vector<int32_t> r_counts(n_chunks, 0);
+
+            pool.parallel_for(n_chunks, [&](int32_t c) {
+                int32_t cs = start + c * chunk_sz;
+                int32_t ce = std::min(end, cs + chunk_sz);
+                int32_t lc = 0;
+                for (int32_t p = cs; p < ce; ++p) {
+                    uint8_t b = X_q[static_cast<size_t>(idx[p]) * n_features + best_feat];
+                    bool go_left = (b == NAN_BIN) ? (best_def_left == 1) : (b <= best_bin);
+                    lc += go_left ? 1 : 0;
+                }
+                l_counts[c] = lc;
+                r_counts[c] = (ce - cs) - lc;
+            });
+
+            std::vector<int32_t> l_off(n_chunks), r_off(n_chunks);
+            int32_t cur_l = start;
+            for (int32_t c = 0; c < n_chunks; ++c) {
+                l_off[c] = cur_l;
+                cur_l += l_counts[c];
+            }
+            mid = cur_l;
+            int32_t cur_r = mid;
+            for (int32_t c = 0; c < n_chunks; ++c) {
+                r_off[c] = cur_r;
+                cur_r += r_counts[c];
+            }
+
+            pool.parallel_for(n_chunks, [&](int32_t c) {
+                int32_t cs = start + c * chunk_sz;
+                int32_t ce = std::min(end, cs + chunk_sz);
+                int32_t lp = l_off[c];
+                int32_t rp = r_off[c];
+                for (int32_t p = cs; p < ce; ++p) {
+                    int32_t row = idx[p];
+                    uint8_t b = X_q[static_cast<size_t>(row) * n_features + best_feat];
+                    bool go_left = (b == NAN_BIN) ? (best_def_left == 1) : (b <= best_bin);
+                    if (go_left) idx_tmp[lp++] = row;
+                    else idx_tmp[rp++] = row;
+                }
+            });
+            std::memcpy(idx.data() + start, idx_tmp.data() + start, static_cast<size_t>(count) * sizeof(int32_t));
+        } else {
+            for (int32_t p = start; p < end; ++p) {
+                int32_t row = idx[p];
+                uint8_t b = X_q[static_cast<size_t>(row) * n_features + best_feat];
+                bool go_left = (b == NAN_BIN) ? (best_def_left == 1) : (b <= best_bin);
+                if (go_left) {
+                    std::swap(idx[mid], idx[p]);
+                    ++mid;
+                }
+            }
+        }
+
+        if (mid == start || mid == end) {
+            if (train_leaf_out != nullptr) {
+                for (int32_t p = start; p < end; ++p) {
+                    train_leaf_out[idx[p]] = leaf_val;
+                }
+            }
+            return node_id;
+        }
+
+        out_feature[node_id] = best_feat;
+        out_threshold[node_id] = bin_edges[bin_offsets[best_feat] + best_bin];
+        out_default_left[node_id] = best_def_left;
+        out_gain[node_id] = static_cast<float>(best_gain);
+
+        int32_t next_depth = depth + 1;
+        int32_t n_left = mid - start;
+        int32_t n_right = end - mid;
+
+        double G_l = 0.0, H_l = 0.0, G_r = 0.0, H_r = 0.0;
+        if (n_left <= n_right) {
+            for (int32_t p = start; p < mid; ++p) {
+                G_l += static_cast<double>(grad[idx[p]]);
+                H_l += static_cast<double>(hess[idx[p]]);
+            }
+            G_r = G_tot - G_l;
+            H_r = H_tot - H_l;
+        } else {
+            for (int32_t p = mid; p < end; ++p) {
+                G_r += static_cast<double>(grad[idx[p]]);
+                H_r += static_cast<double>(hess[idx[p]]);
+            }
+            G_l = G_tot - G_r;
+            H_l = H_tot - H_r;
+        }
+
+        int32_t best_mc = (monotone_constraints != nullptr) ? monotone_constraints[best_feat] : 0;
+        float l_lo = lower_bound, l_hi = upper_bound;
+        float r_lo = lower_bound, r_hi = upper_bound;
+        if (best_mc != 0) {
+            float mid_w = 0.5f * (calc_leaf_weight(best_G_l, best_H_l, reg_lambda, reg_alpha) +
+                                  calc_leaf_weight(best_G_r, best_H_r, reg_lambda, reg_alpha));
+            if (best_mc > 0) {
+                l_hi = std::min(upper_bound, mid_w);
+                r_lo = std::max(lower_bound, mid_w);
+            } else {
+                l_lo = std::max(lower_bound, mid_w);
+                r_hi = std::min(upper_bound, mid_w);
+            }
+        }
+
+        if (next_depth < max_depth) {
+            HistBuffer h_small, h_large;
+            if (n_left <= n_right) {
+                build_hist(start, mid, h_small);
+                subtract_hist(*hists, h_small, h_large);
+                out_left[node_id] = build_node(start, mid, next_depth, &h_small, G_l, H_l, l_lo, l_hi);
+                out_right[node_id] = build_node(mid, end, next_depth, &h_large, G_r, H_r, r_lo, r_hi);
+            } else {
+                build_hist(mid, end, h_small);
+                subtract_hist(*hists, h_small, h_large);
+                out_left[node_id] = build_node(start, mid, next_depth, &h_large, G_l, H_l, l_lo, l_hi);
+                out_right[node_id] = build_node(mid, end, next_depth, &h_small, G_r, H_r, r_lo, r_hi);
+            }
+        } else {
+            out_left[node_id] = build_node(start, mid, next_depth, nullptr, G_l, H_l, l_lo, l_hi);
+            out_right[node_id] = build_node(mid, end, next_depth, nullptr, G_r, H_r, r_lo, r_hi);
+        }
+
+        return node_id;
+    }
+};
+
+inline void predict_single_row_add(
+    const float* x_row,
+    const int32_t* feature,
+    const float* threshold,
+    const int32_t* left,
+    const int32_t* right,
+    const float* value,
+    const uint8_t* default_left,
+    int32_t n_nodes,
+    float scale,
+    float& out_val
+) {
+    int32_t node = 0;
+    for (int32_t step = 0; step < n_nodes; ++step) {
+        int32_t f = feature[node];
+        if (f < 0) break;
+        float v = x_row[f];
+        bool go_left = std::isnan(v) ? (default_left[node] == 1) : (v <= threshold[node]);
+        node = go_left ? left[node] : right[node];
+    }
+    out_val += scale * value[node];
+}
+
+}  // namespace
+
+DXGB_API int32_t compute_bin_edges_cpp(
+    const float* X,
+    int32_t n_samples,
+    int32_t n_features,
+    int32_t max_bin,
+    float* out_edges,      // capacity: n_features * (max_bin - 1)
+    int32_t* out_offsets   // size: n_features + 1
+) {
+    int32_t n_q = max_bin - 1;
+    // Deterministic sketch cap (65,536 rows) for massive datasets (matches XGBoost/LightGBM hist)
+    int32_t stride = (n_samples > 65536) ? (n_samples / 65536) : 1;
+    std::vector<std::vector<float>> per_feat(n_features);
+
+    ThreadPool& pool = global_pool();
+    pool.parallel_for(n_features, [&](int32_t j) {
+        std::vector<float> col;
+        col.reserve((n_samples + stride - 1) / stride);
+        for (int32_t i = 0; i < n_samples; i += stride) {
+            float v = X[static_cast<size_t>(i) * n_features + j];
+            if (std::isfinite(v)) col.push_back(v);
+        }
+        if (col.empty()) return;
+        std::sort(col.begin(), col.end());
+        size_t m = col.size();
+        auto& dst = per_feat[j];
+        dst.reserve(n_q);
+        for (int32_t q = 1; q <= n_q; ++q) {
+            double pos = (static_cast<double>(q) / static_cast<double>(max_bin)) * static_cast<double>(m - 1);
+            size_t lo = static_cast<size_t>(pos);
+            size_t hi = std::min(m - 1, lo + 1);
+            float frac = static_cast<float>(pos - static_cast<double>(lo));
+            float val = col[lo] + frac * (col[hi] - col[lo]);
+            if (dst.empty() || val > dst.back()) {
+                dst.push_back(val);
+            }
+        }
+    });
+
+    out_offsets[0] = 0;
+    int32_t cursor = 0;
+    for (int32_t j = 0; j < n_features; ++j) {
+        const auto& v = per_feat[j];
+        if (!v.empty()) {
+            std::memcpy(out_edges + cursor, v.data(), v.size() * sizeof(float));
+            cursor += static_cast<int32_t>(v.size());
+        }
+        out_offsets[j + 1] = cursor;
+    }
+    return cursor;
+}
+
+DXGB_API void quantize_features_cpp(
+    const float* X,
+    int32_t n_samples,
+    int32_t n_features,
+    const float* bin_edges,
+    const int32_t* bin_offsets,
+    uint8_t* X_q
+) {
+    auto work = [&](int32_t rs, int32_t re) {
+        for (int32_t i = rs; i < re; ++i) {
+            const float* x_row = X + static_cast<size_t>(i) * n_features;
+            uint8_t* q_row = X_q + static_cast<size_t>(i) * n_features;
+            for (int32_t j = 0; j < n_features; ++j) {
+                float v = x_row[j];
+                if (std::isnan(v)) {
+                    q_row[j] = NAN_BIN;
+                    continue;
+                }
+                int32_t s = bin_offsets[j];
+                int32_t e = bin_offsets[j + 1];
+                if (s == e) {
+                    q_row[j] = 0;
+                    continue;
+                }
+                const float* it = std::lower_bound(bin_edges + s, bin_edges + e, v);
+                q_row[j] = static_cast<uint8_t>(it - (bin_edges + s));
+            }
+        }
+    };
+
+    ThreadPool& pool = global_pool();
+    if (pool.num_threads() > 1 && n_samples >= 4096) {
+        int32_t n_chunks = std::min(pool.num_threads() * 2, (n_samples + 1023) / 1024);
+        int32_t chunk_sz = (n_samples + n_chunks - 1) / n_chunks;
+        pool.parallel_for(n_chunks, [&](int32_t c) {
+            int32_t rs = c * chunk_sz;
+            int32_t re = std::min(n_samples, rs + chunk_sz);
+            if (rs < re) work(rs, re);
+        });
+    } else {
+        work(0, n_samples);
+    }
+}
+
+DXGB_API int32_t fit_hist_tree_cpp(
+    const uint8_t* X_q,
+    int32_t n_samples,
+    int32_t n_features,
+    const float* grad,
+    const float* hess,
+    const float* bin_edges,
+    const int32_t* bin_offsets,
+    const int32_t* sample_indices,
+    int32_t n_sub,
+    const int32_t* feat_indices,
+    int32_t n_cand_feats,
+    int32_t max_depth,
+    double min_child_weight,
+    double reg_lambda,
+    double reg_alpha,
+    double gamma,
+    int32_t* out_feature,
+    float* out_threshold,
+    int32_t* out_left,
+    int32_t* out_right,
+    float* out_value,
+    uint8_t* out_default_left,
+    float* out_gain,
+    float* train_leaf_out
+) {
+    TreeBuilder tb;
+    tb.X_q = X_q;
+    tb.n_samples = n_samples;
+    tb.n_features = n_features;
+    tb.grad = grad;
+    tb.hess = hess;
+    tb.bin_edges = bin_edges;
+    tb.bin_offsets = bin_offsets;
+    tb.feat_indices = feat_indices;
+    tb.n_cand_feats = n_cand_feats;
+    tb.max_depth = max_depth;
+    tb.min_child_weight = min_child_weight;
+    tb.reg_lambda = reg_lambda;
+    tb.reg_alpha = reg_alpha;
+    tb.gamma = gamma;
+    tb.out_feature = out_feature;
+    tb.out_threshold = out_threshold;
+    tb.out_left = out_left;
+    tb.out_right = out_right;
+    tb.out_value = out_value;
+    tb.out_default_left = out_default_left;
+    tb.out_gain = out_gain;
+    tb.train_leaf_out = train_leaf_out;
+
+    tb.init_hist_layout();
+    tb.idx.assign(sample_indices, sample_indices + n_sub);
+
+    double G_root = 0.0, H_root = 0.0;
+    for (int32_t i = 0; i < n_sub; ++i) {
+        G_root += static_cast<double>(grad[tb.idx[i]]);
+        H_root += static_cast<double>(hess[tb.idx[i]]);
+    }
+
+    tb.build_node(0, n_sub, 0, nullptr, G_root, H_root);
+    return tb.n_nodes;
+}
+
+DXGB_API void predict_tree_cpp(
+    const float* X,
+    int32_t n_samples,
+    int32_t n_features,
+    const int32_t* feature,
+    const float* threshold,
+    const int32_t* left,
+    const int32_t* right,
+    const float* value,
+    const uint8_t* default_left,
+    int32_t n_nodes,
+    float scale,
+    float* out
+) {
+    for (int32_t i = 0; i < n_samples; ++i) {
+        const float* x_row = X + static_cast<size_t>(i) * n_features;
+        predict_single_row_add(x_row, feature, threshold, left, right, value, default_left, n_nodes, scale, out[i]);
+    }
+}
+
+DXGB_API void predict_ensemble_cpp(
+    const float* X,
+    int32_t n_samples,
+    int32_t n_features,
+    const int32_t* offsets,
+    int32_t n_trees,
+    const int32_t* feature,
+    const float* threshold,
+    const int32_t* left,
+    const int32_t* right,
+    const float* value,
+    const uint8_t* default_left,
+    float lr,
+    float* out
+) {
+    // Cache-blocked traversal: process 256-row blocks tree-by-tree so each tree stays hot in L1 cache
+    constexpr int32_t BLOCK = 256;
+    auto run_block = [&](int32_t rs, int32_t re) {
+        for (int32_t t = 0; t < n_trees; ++t) {
+            int32_t s = offsets[t];
+            int32_t n_nodes = offsets[t + 1] - s;
+            const int32_t* tf = feature + s;
+            const float* tth = threshold + s;
+            const int32_t* tl = left + s;
+            const int32_t* tr = right + s;
+            const float* tv = value + s;
+            const uint8_t* tdl = default_left + s;
+            for (int32_t i = rs; i < re; ++i) {
+                const float* x_row = X + static_cast<size_t>(i) * n_features;
+                predict_single_row_add(x_row, tf, tth, tl, tr, tv, tdl, n_nodes, lr, out[i]);
+            }
+        }
+    };
+
+    ThreadPool& pool = global_pool();
+    if (pool.num_threads() > 1 && n_samples >= 2048) {
+        int32_t n_blocks = (n_samples + BLOCK - 1) / BLOCK;
+        pool.parallel_for(n_blocks, [&](int32_t b) {
+            int32_t rs = b * BLOCK;
+            int32_t re = std::min(n_samples, rs + BLOCK);
+            run_block(rs, re);
+        });
+    } else {
+        for (int32_t rs = 0; rs < n_samples; rs += BLOCK) {
+            run_block(rs, std::min(n_samples, rs + BLOCK));
+        }
+    }
+}
+
+DXGB_API int32_t fit_ensemble_cpp(
+    const float* X,
+    const uint8_t* X_q,
+    const float* y,
+    const float* sample_weight,  // nullable
+    int32_t n_samples,
+    int32_t n_features,
+    const float* bin_edges,
+    const int32_t* bin_offsets,
+    int32_t n_estimators,
+    float lr,
+    int32_t max_depth,
+    double min_child_weight,
+    double subsample,
+    double colsample_bytree,
+    double reg_lambda,
+    double reg_alpha,
+    double gamma,
+    int32_t obj_type,  // 0=quad_logcosh, 1=mse, 2=binary_logloss
+    float alpha,
+    float logcosh_gamma,
+    uint64_t seed,
+    float* preds,          // initialized with base_score or base_margin
+    const float* X_val,    // nullable
+    const float* y_val,    // nullable
+    int32_t n_val,
+    int32_t early_stopping_rounds,  // <= 0 disables
+    int32_t is_binary,
+    float base_score,
+    int32_t use_goss,               // 1 enables GOSS on n_samples >= 4096
+    float goss_top_rate,
+    float goss_other_rate,
+    // Pre-allocated flat output buffers (capacity = n_estimators * ((1 << (max_depth+1)) - 1))
+    int32_t* out_offsets,  // size n_estimators + 1
+    int32_t* out_feature,
+    float* out_threshold,
+    int32_t* out_left,
+    int32_t* out_right,
+    float* out_value,
+    uint8_t* out_default_left,
+    float* out_gain,
+    double* out_eval_losses,  // size n_estimators (nullable if X_val==nullptr)
+    int32_t* out_n_evals,
+    int32_t* out_best_iter
+) {
+    std::mt19937_64 rng(seed);
+    int32_t n_sub = (subsample < 1.0) ? std::max(1, static_cast<int32_t>(std::llround(subsample * n_samples))) : n_samples;
+    int32_t n_col = (colsample_bytree < 1.0) ? std::max(1, static_cast<int32_t>(std::llround(colsample_bytree * n_features))) : n_features;
+
+    std::vector<int32_t> row_pool(n_samples);
+    for (int32_t i = 0; i < n_samples; ++i) row_pool[i] = i;
+    std::vector<int32_t> col_pool(n_features);
+    for (int32_t j = 0; j < n_features; ++j) col_pool[j] = j;
+
+    std::vector<float> grad(n_samples);
+    std::vector<float> hess(n_samples);
+    std::vector<float> leaf_buf(n_samples);
+    std::vector<uint8_t> in_bag(n_samples);
+    std::vector<float> abs_g;
+    if (use_goss && n_samples >= 4096) abs_g.resize(n_samples);
+
+    std::vector<float> val_preds;
+    if (X_val != nullptr && n_val > 0) {
+        val_preds.assign(n_val, base_score);
+    }
+
+    double best_val_loss = std::numeric_limits<double>::infinity();
+    int32_t best_iter = 0;
+    int32_t rounds_no_improve = 0;
+    int32_t n_evals = 0;
+
+    out_offsets[0] = 0;
+    int32_t cursor = 0;
+    int32_t n_trees_built = 0;
+
+    for (int32_t t = 0; t < n_estimators; ++t) {
+        compute_grad_hess(obj_type, alpha, logcosh_gamma, y, preds, sample_weight, n_samples, grad.data(), hess.data());
+
+        // Fast xorshift64* partial Fisher-Yates shuffle for row & column subsampling
+        auto fast_next = [&rng]() -> uint64_t {
+            return rng();
+        };
+        // Row subsampling: GOSS (Gradient-based One-Side Sampling) or uniform random
+        int32_t n_round_sub = n_sub;
+        if (use_goss && n_samples >= 4096) {
+            int32_t n_top = std::max(1, static_cast<int32_t>(std::llround(goss_top_rate * n_samples)));
+            int32_t n_other = std::max(1, static_cast<int32_t>(std::llround(goss_other_rate * n_samples)));
+            if (n_top + n_other < n_samples) {
+                for (int32_t i = 0; i < n_samples; ++i) {
+                    row_pool[i] = i;
+                    abs_g[i] = std::fabs(grad[i]);
+                }
+                std::nth_element(
+                    row_pool.begin(),
+                    row_pool.begin() + n_top,
+                    row_pool.end(),
+                    [&abs_g](int32_t a, int32_t b) { return abs_g[a] > abs_g[b]; }
+                );
+                // Sample n_other rows from the small-gradient tail and rescale
+                int32_t rem = n_samples - n_top;
+                float fact = static_cast<float>(rem) / static_cast<float>(n_other);
+                for (int32_t i = 0; i < n_other; ++i) {
+                    int32_t j = n_top + i + static_cast<int32_t>(fast_next() % static_cast<uint64_t>(rem - i));
+                    std::swap(row_pool[n_top + i], row_pool[j]);
+                    int32_t r_idx = row_pool[n_top + i];
+                    grad[r_idx] *= fact;
+                    hess[r_idx] *= fact;
+                }
+                n_round_sub = n_top + n_other;
+            }
+        } else if (n_sub < n_samples) {
+            for (int32_t i = 0; i < n_sub; ++i) {
+                uint64_t range = static_cast<uint64_t>(n_samples - i);
+                int32_t j = i + static_cast<int32_t>(fast_next() % range);
+                std::swap(row_pool[i], row_pool[j]);
+            }
+        }
+        if (n_col < n_features) {
+            for (int32_t i = 0; i < n_col; ++i) {
+                uint64_t range = static_cast<uint64_t>(n_features - i);
+                int32_t j = i + static_cast<int32_t>(fast_next() % range);
+                std::swap(col_pool[i], col_pool[j]);
+            }
+        }
+
+        TreeBuilder tb;
+        tb.X_q = X_q;
+        tb.n_samples = n_samples;
+        tb.n_features = n_features;
+        tb.grad = grad.data();
+        tb.hess = hess.data();
+        tb.bin_edges = bin_edges;
+        tb.bin_offsets = bin_offsets;
+        tb.feat_indices = col_pool.data();
+        tb.n_cand_feats = n_col;
+        tb.max_depth = max_depth;
+        tb.min_child_weight = min_child_weight;
+        tb.reg_lambda = reg_lambda;
+        tb.reg_alpha = reg_alpha;
+        tb.gamma = gamma;
+        tb.out_feature = out_feature + cursor;
+        tb.out_threshold = out_threshold + cursor;
+        tb.out_left = out_left + cursor;
+        tb.out_right = out_right + cursor;
+        tb.out_value = out_value + cursor;
+        tb.out_default_left = out_default_left + cursor;
+        tb.out_gain = out_gain + cursor;
+        tb.train_leaf_out = leaf_buf.data();
+
+        tb.init_hist_layout();
+        tb.idx.assign(row_pool.begin(), row_pool.begin() + n_round_sub);
+
+        double G_root = 0.0, H_root = 0.0;
+        for (int32_t i = 0; i < n_round_sub; ++i) {
+            G_root += static_cast<double>(grad[tb.idx[i]]);
+            H_root += static_cast<double>(hess[tb.idx[i]]);
+        }
+        tb.build_node(0, n_round_sub, 0, nullptr, G_root, H_root);
+        int32_t n_nodes = tb.n_nodes;
+
+        // Predict out-of-bag rows only
+        if (n_round_sub < n_samples) {
+            in_bag.assign(n_samples, 0);
+            for (int32_t i = 0; i < n_round_sub; ++i) in_bag[row_pool[i]] = 1;
+            for (int32_t i = 0; i < n_samples; ++i) {
+                if (!in_bag[i]) {
+                    float v = 0.0f;
+                    predict_single_row_add(
+                        X + static_cast<size_t>(i) * n_features,
+                        out_feature + cursor,
+                        out_threshold + cursor,
+                        out_left + cursor,
+                        out_right + cursor,
+                        out_value + cursor,
+                        out_default_left + cursor,
+                        n_nodes,
+                        1.0f,
+                        v
+                    );
+                    leaf_buf[i] = v;
+                }
+            }
+        }
+
+        for (int32_t i = 0; i < n_samples; ++i) {
+            preds[i] += lr * leaf_buf[i];
+        }
+
+        cursor += n_nodes;
+        n_trees_built = t + 1;
+        out_offsets[n_trees_built] = cursor;
+
+        if (X_val != nullptr && y_val != nullptr && n_val > 0) {
+            predict_tree_cpp(
+                X_val,
+                n_val,
+                n_features,
+                out_feature + (cursor - n_nodes),
+                out_threshold + (cursor - n_nodes),
+                out_left + (cursor - n_nodes),
+                out_right + (cursor - n_nodes),
+                out_value + (cursor - n_nodes),
+                out_default_left + (cursor - n_nodes),
+                n_nodes,
+                lr,
+                val_preds.data()
+            );
+            double v_loss = compute_eval_loss(y_val, val_preds.data(), n_val, is_binary);
+            if (out_eval_losses != nullptr) {
+                out_eval_losses[n_evals] = v_loss;
+            }
+            ++n_evals;
+            if (v_loss < best_val_loss - 1e-7) {
+                best_val_loss = v_loss;
+                best_iter = t;
+                rounds_no_improve = 0;
+            } else {
+                ++rounds_no_improve;
+                if (early_stopping_rounds > 0 && rounds_no_improve >= early_stopping_rounds) {
+                    n_trees_built = best_iter + 1;
+                    break;
+                }
+            }
+        } else {
+            best_iter = t;
+        }
+    }
+
+    if (out_n_evals != nullptr) *out_n_evals = n_evals;
+    if (out_best_iter != nullptr) *out_best_iter = best_iter;
+    return n_trees_built;
+}
+
+// ============================================================================
+// High-Speed C++17 Residual Tabular Neural Network (2-Layer SiLU MLP + AdamW)
+// ============================================================================
+
+DXGB_API void fit_mlp_cpp(
+    const float* X,
+    const float* target,       // residuals (regression) or binary labels (classification)
+    const float* base_pred,    // GBDT raw predictions (for binary log-loss joint refinement)
+    int32_t n_samples,
+    int32_t n_features,
+    int32_t hidden_dim,
+    int32_t epochs,
+    float lr,
+    float weight_decay,
+    int32_t is_binary,
+    uint64_t seed,
+    // Output standardized stats + MLP weights
+    float* out_mean,    // [n_features]
+    float* out_inv_std, // [n_features]
+    float* out_W1,      // [n_features * hidden_dim]
+    float* out_b1,      // [hidden_dim]
+    float* out_W2,      // [hidden_dim]
+    float* out_b2       // [1]
+) {
+    // 1. Compute per-feature mean & inv_std ignoring NaNs
+    for (int32_t j = 0; j < n_features; ++j) {
+        double sum = 0.0, sq = 0.0;
+        int32_t cnt = 0;
+        for (int32_t i = 0; i < n_samples; ++i) {
+            float v = X[static_cast<size_t>(i) * n_features + j];
+            if (!std::isnan(v) && std::isfinite(v)) {
+                sum += static_cast<double>(v);
+                sq += static_cast<double>(v) * static_cast<double>(v);
+                ++cnt;
+            }
+        }
+        double mean = (cnt > 0) ? (sum / cnt) : 0.0;
+        double var = (cnt > 1) ? std::max(0.0, (sq / cnt) - mean * mean) : 1.0;
+        double std_v = std::sqrt(var);
+        out_mean[j] = static_cast<float>(mean);
+        out_inv_std[j] = (std_v > 1e-6) ? static_cast<float>(1.0 / std_v) : 1.0f;
+    }
+
+    // Standardize X into compact buffer (NaN -> 0.0)
+    std::vector<float> Xs(static_cast<size_t>(n_samples) * n_features);
+    for (int32_t i = 0; i < n_samples; ++i) {
+        const float* xr = X + static_cast<size_t>(i) * n_features;
+        float* sr = Xs.data() + static_cast<size_t>(i) * n_features;
+        for (int32_t j = 0; j < n_features; ++j) {
+            float v = xr[j];
+            if (std::isnan(v) || !std::isfinite(v)) {
+                sr[j] = 0.0f;
+            } else {
+                float z = (v - out_mean[j]) * out_inv_std[j];
+                sr[j] = std::max(-6.0f, std::min(6.0f, z));
+            }
+        }
+    }
+
+    // 2. He/Xavier initialization
+    std::mt19937_64 rng(seed);
+    float scale1 = std::sqrt(2.0f / static_cast<float>(n_features + hidden_dim));
+    float scale2 = std::sqrt(1.0f / static_cast<float>(hidden_dim)) * 0.1f;
+    std::normal_distribution<float> nd1(0.0f, scale1);
+    std::normal_distribution<float> nd2(0.0f, scale2);
+
+    int32_t n_w1 = n_features * hidden_dim;
+    for (int32_t k = 0; k < n_w1; ++k) out_W1[k] = nd1(rng);
+    for (int32_t h = 0; h < hidden_dim; ++h) {
+        out_b1[h] = 0.0f;
+        out_W2[h] = nd2(rng);
+    }
+    out_b2[0] = 0.0f;
+
+    // AdamW state
+    std::vector<float> mW1(n_w1, 0.0f), vW1(n_w1, 0.0f), gW1(n_w1, 0.0f);
+    std::vector<float> mb1(hidden_dim, 0.0f), vb1(hidden_dim, 0.0f), gb1(hidden_dim, 0.0f);
+    std::vector<float> mW2(hidden_dim, 0.0f), vW2(hidden_dim, 0.0f), gW2(hidden_dim, 0.0f);
+    float mb2 = 0.0f, vb2 = 0.0f;
+
+    std::vector<int32_t> order(n_samples);
+    for (int32_t i = 0; i < n_samples; ++i) order[i] = i;
+
+    int32_t batch_size = std::min(n_samples, 128);
+    std::vector<float> h_pre(hidden_dim);
+    std::vector<float> h_act(hidden_dim);
+    std::vector<float> h_sig(hidden_dim);
+
+    int32_t step = 0;
+    constexpr float beta1 = 0.9f, beta2 = 0.999f, eps = 1e-8f;
+
+    for (int32_t ep = 0; ep < epochs; ++ep) {
+        std::shuffle(order.begin(), order.end(), rng);
+        // Cosine learning rate decay
+        float cos_mul = 0.5f * (1.0f + std::cos(3.14159265f * static_cast<float>(ep) / static_cast<float>(std::max(1, epochs))));
+        float cur_lr = lr * (0.1f + 0.9f * cos_mul);
+
+        for (int32_t b_start = 0; b_start < n_samples; b_start += batch_size) {
+            int32_t b_end = std::min(n_samples, b_start + batch_size);
+            int32_t bs = b_end - b_start;
+            float inv_bs = 1.0f / static_cast<float>(bs);
+
+            std::fill(gW1.begin(), gW1.end(), 0.0f);
+            std::fill(gb1.begin(), gb1.end(), 0.0f);
+            std::fill(gW2.begin(), gW2.end(), 0.0f);
+            float gb2 = 0.0f;
+
+            for (int32_t bi = b_start; bi < b_end; ++bi) {
+                int32_t row = order[bi];
+                const float* xr = Xs.data() + static_cast<size_t>(row) * n_features;
+
+                // Forward: h = SiLU(x @ W1 + b1), y = h @ W2 + b2
+                float out = out_b2[0];
+                for (int32_t h = 0; h < hidden_dim; ++h) {
+                    float z = out_b1[h];
+                    const float* w1_col = out_W1 + h;
+                    for (int32_t j = 0; j < n_features; ++j) {
+                        z += xr[j] * w1_col[j * hidden_dim];
+                    }
+                    float sig = 1.0f / (1.0f + std::exp(-std::max(-20.0f, std::min(20.0f, z))));
+                    float act = z * sig;
+                    h_pre[h] = z;
+                    h_sig[h] = sig;
+                    h_act[h] = act;
+                    out += act * out_W2[h];
+                }
+
+                // Loss gradient dL/dout
+                float d_out = 0.0f;
+                if (is_binary) {
+                    float total_z = std::max(-30.0f, std::min(30.0f, base_pred[row] + out));
+                    float p = 1.0f / (1.0f + std::exp(-total_z));
+                    d_out = (p - target[row]) * inv_bs;
+                } else {
+                    float r = out - target[row];
+                    // Smooth Log-Cosh gradient (bounded in [-gamma, gamma] for outlier immunity)
+                    constexpr float g_lc = 0.5f;
+                    d_out = g_lc * std::tanh(r / g_lc) * inv_bs;
+                }
+
+                gb2 += d_out;
+                for (int32_t h = 0; h < hidden_dim; ++h) {
+                    gW2[h] += d_out * h_act[h];
+                    // d(SiLU)/dz = sig * (1 + z * (1 - sig))
+                    float d_silu = h_sig[h] * (1.0f + h_pre[h] * (1.0f - h_sig[h]));
+                    float dh = d_out * out_W2[h] * d_silu;
+                    gb1[h] += dh;
+                    for (int32_t j = 0; j < n_features; ++j) {
+                        gW1[j * hidden_dim + h] += dh * xr[j];
+                    }
+                }
+            }
+
+            // AdamW update
+            ++step;
+            float bc1 = 1.0f - std::pow(beta1, static_cast<float>(step));
+            float bc2 = 1.0f - std::pow(beta2, static_cast<float>(step));
+            float step_lr = cur_lr * std::sqrt(bc2) / bc1;
+
+            for (int32_t k = 0; k < n_w1; ++k) {
+                mW1[k] = beta1 * mW1[k] + (1.0f - beta1) * gW1[k];
+                vW1[k] = beta2 * vW1[k] + (1.0f - beta2) * gW1[k] * gW1[k];
+                out_W1[k] = out_W1[k] * (1.0f - cur_lr * weight_decay) - step_lr * mW1[k] / (std::sqrt(vW1[k]) + eps);
+            }
+            for (int32_t h = 0; h < hidden_dim; ++h) {
+                mb1[h] = beta1 * mb1[h] + (1.0f - beta1) * gb1[h];
+                vb1[h] = beta2 * vb1[h] + (1.0f - beta2) * gb1[h] * gb1[h];
+                out_b1[h] -= step_lr * mb1[h] / (std::sqrt(vb1[h]) + eps);
+
+                mW2[h] = beta1 * mW2[h] + (1.0f - beta1) * gW2[h];
+                vW2[h] = beta2 * vW2[h] + (1.0f - beta2) * gW2[h] * gW2[h];
+                out_W2[h] = out_W2[h] * (1.0f - cur_lr * weight_decay) - step_lr * mW2[h] / (std::sqrt(vW2[h]) + eps);
+            }
+            mb2 = beta1 * mb2 + (1.0f - beta1) * gb2;
+            vb2 = beta2 * vb2 + (1.0f - beta2) * gb2 * gb2;
+            out_b2[0] -= step_lr * mb2 / (std::sqrt(vb2) + eps);
+        }
+    }
+}
+
+DXGB_API void predict_mlp_cpp(
+    const float* X,
+    int32_t n_samples,
+    int32_t n_features,
+    int32_t hidden_dim,
+    const float* mean,
+    const float* inv_std,
+    const float* W1,
+    const float* b1,
+    const float* W2,
+    const float* b2,
+    float scale,
+    float* out
+) {
+    std::vector<float> z_row(n_features);
+    for (int32_t i = 0; i < n_samples; ++i) {
+        const float* xr = X + static_cast<size_t>(i) * n_features;
+        for (int32_t j = 0; j < n_features; ++j) {
+            float v = xr[j];
+            if (std::isnan(v) || !std::isfinite(v)) {
+                z_row[j] = 0.0f;
+            } else {
+                float z = (v - mean[j]) * inv_std[j];
+                z_row[j] = std::max(-6.0f, std::min(6.0f, z));
+            }
+        }
+        float acc = b2[0];
+        for (int32_t h = 0; h < hidden_dim; ++h) {
+            float z = b1[h];
+            for (int32_t j = 0; j < n_features; ++j) {
+                z += z_row[j] * W1[j * hidden_dim + h];
+            }
+            float sig = 1.0f / (1.0f + std::exp(-std::max(-20.0f, std::min(20.0f, z))));
+            acc += (z * sig) * W2[h];
+        }
+        out[i] += scale * acc;
+    }
+}

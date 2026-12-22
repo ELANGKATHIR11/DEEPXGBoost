@@ -1,6 +1,14 @@
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 *.egg-info/
 dist/
 build/
-.pytest_cache/
+*.dll
+*.so
+*.dylib
+*.lib
+*.pdb
+Tabular_Data_Analysis_and_ML-main/

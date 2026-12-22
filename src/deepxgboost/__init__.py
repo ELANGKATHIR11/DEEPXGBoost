@@ -1,17 +1,29 @@
 """DEEPXGBoost: Standalone physics-informed 2nd-order gradient boosting (zero xgboost dependency)."""
 
-from .estimator import DeepXGBoostMicroCPU, DeepXGBoostRegressor, DeepXGBoostTurbo
+from .estimator import (
+    DeepXGBoostClassifier,
+    DeepXGBoostMicroCPU,
+    DeepXGBoostRegressor,
+    DeepXGBoostTurbo,
+)
 from .features import HierarchicalEBEncoder, YukawaSpatialEncoder
-from .objectives import BaseObjective, HybridQuadLogCoshObjective, MSEObjective
+from .objectives import (
+    BaseObjective,
+    BinaryLogLossObjective,
+    HybridQuadLogCoshObjective,
+    MSEObjective,
+)
 
 __version__ = "0.1.0"
 __all__ = [
+    "BaseObjective",
+    "BinaryLogLossObjective",
+    "DeepXGBoostClassifier",
+    "DeepXGBoostMicroCPU",
     "DeepXGBoostRegressor",
     "DeepXGBoostTurbo",
-    "DeepXGBoostMicroCPU",
-    "YukawaSpatialEncoder",
     "HierarchicalEBEncoder",
-    "BaseObjective",
     "HybridQuadLogCoshObjective",
     "MSEObjective",
+    "YukawaSpatialEncoder",
 ]
