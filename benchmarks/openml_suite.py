@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import xgboost as xgb
 from sklearn.datasets import (
     fetch_openml,
     load_breast_cancer,
@@ -23,7 +24,6 @@ from sklearn.model_selection import KFold, StratifiedKFold
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-import xgboost as xgb
 from deepxgboost import DeepXGBoostClassifier, DeepXGBoostMicroCPU, DeepXGBoostTurbo
 from deepxgboost._cpp_backend import HAS_CPP
 
