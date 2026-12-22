@@ -6,6 +6,12 @@ from .estimator import (
     DeepXGBoostRegressor,
     DeepXGBoostTurbo,
 )
+
+# Public D-Boost aliases
+DBoostRegressor = DeepXGBoostRegressor
+DBoostClassifier = DeepXGBoostClassifier
+DBoostTurbo = DeepXGBoostTurbo
+DBoostMicroCPU = DeepXGBoostMicroCPU
 from .features import HierarchicalEBEncoder, YukawaSpatialEncoder
 from .objectives import (
     BaseObjective,
@@ -18,6 +24,10 @@ __version__ = "0.1.2"
 __all__ = [
     "BaseObjective",
     "BinaryLogLossObjective",
+    "DBoostClassifier",
+    "DBoostMicroCPU",
+    "DBoostRegressor",
+    "DBoostTurbo",
     "DeepXGBoostClassifier",
     "DeepXGBoostMicroCPU",
     "DeepXGBoostRegressor",

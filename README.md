@@ -1,6 +1,6 @@
-# DEEPXGBoost (`v0.1.2`)
+# D-Boost (`v0.1.2`)
 
-An ultra-fast, lightweight **C++17 multi-core** (plus optional **CUDA** kernel) histogram gradient boosting library with an **auto-gated Residual SiLU MLP** — zero `xgboost` or `scikit-learn` runtime dependency.
+An ultra-fast, lightweight **C++17 multi-core** (plus optional **CUDA** kernel) histogram gradient boosting library featuring the **D-Boost** algorithm (Proximal Newton + Hybrid Quad-LogCosh + ACOB v2.1 6-moment confidence-guided split selection + auto-gated Residual SiLU MLP) — zero `xgboost` or `scikit-learn` runtime dependency.
 
 ## Highlights (`v0.1.2`)
 - **Full C++17 Multi-Core Engine (`_core.cpp`)**: Persistent `ThreadPool`, parallel quantile sketching (`compute_bin_edges_cpp`), parallel quantization, histogram subtraction, parallel row partitioning, and cache-blocked batch inference (`predict_ensemble_cpp`).
@@ -33,19 +33,19 @@ python scripts/build_cpp.py
 
 ## Quick Start
 ```python
-from deepxgboost import DeepXGBoostClassifier, DeepXGBoostMicroCPU, DeepXGBoostTurbo
+from deepxgboost import DBoostClassifier, DBoostMicroCPU, DBoostTurbo
 
 # Regression with auto-gated C++ Residual MLP
-model = DeepXGBoostTurbo()
+model = DBoostTurbo()
 model.fit(X_train, y_train)
 preds = model.predict(X_test)
 contribs = model.predict_contributions(X_test)  # shape: (n_samples, n_features + 1)
 model.save("model_turbo.npz")
 
-loaded = DeepXGBoostTurbo.load("model_turbo.npz")
+loaded = DBoostTurbo.load("model_turbo.npz")
 
 # Binary or Multiclass Classification
-clf = DeepXGBoostClassifier(scale_pos_weight=1.0)
+clf = DBoostClassifier(scale_pos_weight=1.0)
 clf.fit(X_train, y_train)
 proba = clf.predict_proba(X_test)
 ```
