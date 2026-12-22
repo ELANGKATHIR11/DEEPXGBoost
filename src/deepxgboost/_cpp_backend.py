@@ -58,7 +58,7 @@ if _LIB_PATH.exists():
             _C_I32, _C_F32, _C_I32, _C_F64, _C_F64, _C_F64, _C_F64, _C_F64, _C_F64,
             _C_I32, _C_F32, _C_F32, _C_U64, _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_I32,
             _C_I32, _C_I32, _C_F32,
-            _C_I32, _C_F32, _C_F32,
+            _C_I32, _C_F32, _C_F32, _C_VOID_P,
             _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_VOID_P,
             _C_VOID_P, _C_VOID_P, _C_VOID_P,
         ]
@@ -77,6 +77,12 @@ if _LIB_PATH.exists():
             _C_F32, _C_VOID_P,
         ]
         _lib.predict_mlp_cpp.restype = None
+
+        _lib.predict_contributions_cpp.argtypes = [
+            _C_VOID_P, _C_I32, _C_I32, _C_VOID_P, _C_I32, _C_VOID_P, _C_VOID_P,
+            _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_F32, _C_F32, _C_VOID_P,
+        ]
+        _lib.predict_contributions_cpp.restype = None
 
         _LIB = _lib
         HAS_CPP = True
@@ -208,6 +214,7 @@ def fit_ensemble_cpp(
     use_goss: bool = False,
     goss_top_rate: float = 0.2,
     goss_other_rate: float = 0.1,
+    monotone_constraints: np.ndarray | None = None,
 ) -> tuple[
     np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray,
     list[float], int,
@@ -240,6 +247,7 @@ def fit_ensemble_cpp(
     n_evals = ctypes.c_int32(0)
     best_iter = ctypes.c_int32(0)
 
+    mc_c = np.ascontiguousarray(monotone_constraints, dtype=np.int32) if monotone_constraints is not None else None
     n_trees = _LIB.fit_ensemble_cpp(
         X_c.ctypes.data, X_q_c.ctypes.data, y_c.ctypes.data,
         sw_c.ctypes.data if sw_c is not None else 0,
@@ -252,6 +260,7 @@ def fit_ensemble_cpp(
         y_val_c.ctypes.data if y_val_c is not None else 0,
         n_val, int(early_stopping_rounds or 0), 1 if is_binary else 0, float(base_score),
         1 if use_goss else 0, float(goss_top_rate), float(goss_other_rate),
+        mc_c.ctypes.data if mc_c is not None else 0,
         out_offsets.ctypes.data, out_feat.ctypes.data, out_thresh.ctypes.data,
         out_left.ctypes.data, out_right.ctypes.data, out_val.ctypes.data,
         out_dl.ctypes.data, out_gain.ctypes.data,
@@ -372,3 +381,30 @@ def predict_mlp_cpp(
         W1.ctypes.data, b1.ctypes.data, W2.ctypes.data, b2.ctypes.data,
         float(scale), out.ctypes.data,
     )
+
+
+def predict_contributions_cpp(
+    X: np.ndarray,
+    offsets: np.ndarray,
+    feature: np.ndarray,
+    threshold: np.ndarray,
+    left: np.ndarray,
+    right: np.ndarray,
+    value: np.ndarray,
+    default_left: np.ndarray,
+    lr: float,
+    base_score: float,
+) -> np.ndarray:
+    assert _LIB is not None
+    X_c = np.ascontiguousarray(X, dtype=np.float32)
+    n_samples, n_features = X_c.shape
+    out = np.empty((n_samples, n_features + 1), dtype=np.float32)
+    n_trees = len(offsets) - 1
+    _LIB.predict_contributions_cpp(
+        X_c.ctypes.data, n_samples, n_features,
+        offsets.ctypes.data, n_trees,
+        feature.ctypes.data, threshold.ctypes.data, left.ctypes.data, right.ctypes.data,
+        value.ctypes.data, default_left.ctypes.data,
+        float(lr), float(base_score), out.ctypes.data,
+    )
+    return out

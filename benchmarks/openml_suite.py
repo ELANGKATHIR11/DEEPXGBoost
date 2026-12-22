@@ -51,7 +51,7 @@ def bench_regression_suite(use_openml: bool = False) -> None:
                 X = np.asarray(oml.data, dtype=np.float32)
                 y = np.asarray(oml.target, dtype=np.float32)
                 datasets.append((name, X, y))
-            except Exception as exc:
+            except (OSError, ValueError, RuntimeError) as exc:
                 print(f"[skip] {name}: {exc}")
 
     print(f"\n=== REGRESSION SUITE (5-Fold CV, HAS_CPP={HAS_CPP}) ===")
@@ -105,14 +105,15 @@ def bench_classification_suite() -> None:
     skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
     for ds_name, X, y in datasets:
         n_cls = len(np.unique(y))
+        eval_m = "logloss" if n_cls == 2 else "mlogloss"
         for m_name, fn in [
             ("DEEPXGBoost Clf", lambda: DeepXGBoostClassifier(n_estimators=80, max_depth=5, random_state=42)),
             (
                 "XGBoost 3.4 (hist)",
-                lambda: xgb.XGBClassifier(
+                lambda em=eval_m: xgb.XGBClassifier(
                     n_estimators=80, learning_rate=0.09, max_depth=5, max_bin=128,
                     subsample=0.85, colsample_bytree=0.80, reg_lambda=3.0, reg_alpha=0.5,
-                    tree_method="hist", n_jobs=1, eval_metric="logloss" if n_cls == 2 else "mlogloss",
+                    tree_method="hist", n_jobs=1, eval_metric=em,
                     random_state=42,
                 ),
             ),

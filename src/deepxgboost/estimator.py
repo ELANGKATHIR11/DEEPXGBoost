@@ -11,6 +11,7 @@ from ._cpp_backend import (
     HAS_CPP,
     fit_ensemble_cpp,
     fit_mlp_cpp,
+    predict_contributions_cpp,
     predict_ensemble_cpp,
     predict_mlp_cpp,
 )
@@ -113,6 +114,7 @@ class DeepXGBoostRegressor:
         "use_goss",
         "goss_top_rate",
         "goss_other_rate",
+        "monotone_constraints",
         "random_state",
     )
 
@@ -140,6 +142,7 @@ class DeepXGBoostRegressor:
         use_goss: bool = False,
         goss_top_rate: float = 0.2,
         goss_other_rate: float = 0.1,
+        monotone_constraints: tuple[int, ...] | list[int] | None = None,
         random_state: int = 42,
     ):
         self.n_estimators = int(n_estimators)
@@ -164,6 +167,7 @@ class DeepXGBoostRegressor:
         self.use_goss = bool(use_goss)
         self.goss_top_rate = float(goss_top_rate)
         self.goss_other_rate = float(goss_other_rate)
+        self.monotone_constraints = monotone_constraints
         self.random_state = int(random_state)
         self._validate_params()
 
@@ -308,6 +312,14 @@ class DeepXGBoostRegressor:
         bin_edges = compute_bin_edges(X32, max_bin=self.max_bin)
         X_q = quantize_features(X32, bin_edges)
 
+        mc_arr: np.ndarray | None = None
+        if self.monotone_constraints is not None:
+            mc_arr = np.asarray(self.monotone_constraints, dtype=np.int32)
+            if mc_arr.ndim != 1 or len(mc_arr) != n_features:
+                raise ValueError(f"monotone_constraints must have length {n_features}, got {mc_arr.shape}.")
+            if not np.all(np.isin(mc_arr, [-1, 0, 1])):
+                raise ValueError("monotone_constraints entries must be in {-1, 0, 1}.")
+
         # Full C++ boosting loop for built-in objectives (zero Python loop overhead)
         if HAS_CPP and not isinstance(self.objective, BaseObjective) and self.max_depth <= 20:
             obj_map = {"quad_logcosh": 0, "mse": 1, "binary_logloss": 2}
@@ -339,6 +351,7 @@ class DeepXGBoostRegressor:
                 use_goss=self.use_goss,
                 goss_top_rate=self.goss_top_rate,
                 goss_other_rate=self.goss_other_rate,
+                monotone_constraints=mc_arr,
             )
             n_trees = len(offsets) - 1
             self.trees_ = [
@@ -593,10 +606,18 @@ class DeepXGBoostRegressor:
         n_samples, n_features = X32.shape
         if n_features != self.n_features_in_:
             raise ValueError(f"X has {n_features} features, expected {self.n_features_in_}.")
+        if n_samples == 0:
+            out = np.zeros((0, n_features + 1), dtype=np.float32)
+            return out
+
+        if HAS_CPP and self._flat_cache is not None:
+            c_off, c_feat, c_th, c_le, c_ri, c_va, c_dl = self._flat_cache
+            return predict_contributions_cpp(
+                X32, c_off, c_feat, c_th, c_le, c_ri, c_va, c_dl, self.learning_rate, self.base_score_
+            )
+
         out = np.zeros((n_samples, n_features + 1), dtype=np.float32)
         out[:, -1] = np.float32(self.base_score_)
-        if n_samples == 0:
-            return out
 
         lr = np.float32(self.learning_rate)
         for t in self.trees_:

@@ -914,6 +914,7 @@ DXGB_API int32_t fit_ensemble_cpp(
     int32_t use_goss,               // 1 enables GOSS on n_samples >= 4096
     float goss_top_rate,
     float goss_other_rate,
+    const int32_t* monotone_constraints,  // nullable; size n_features (-1, 0, +1)
     // Pre-allocated flat output buffers (capacity = n_estimators * ((1 << (max_depth+1)) - 1))
     int32_t* out_offsets,  // size n_estimators + 1
     int32_t* out_feature,
@@ -1022,6 +1023,7 @@ DXGB_API int32_t fit_ensemble_cpp(
         tb.reg_lambda = reg_lambda;
         tb.reg_alpha = reg_alpha;
         tb.gamma = gamma;
+        tb.monotone_constraints = monotone_constraints;
         tb.out_feature = out_feature + cursor;
         tb.out_threshold = out_threshold + cursor;
         tb.out_left = out_left + cursor;
@@ -1331,5 +1333,65 @@ DXGB_API void predict_mlp_cpp(
             acc += (z * sig) * W2[h];
         }
         out[i] += scale * acc;
+    }
+}
+
+DXGB_API void predict_contributions_cpp(
+    const float* X,
+    int32_t n_samples,
+    int32_t n_features,
+    const int32_t* offsets,
+    int32_t n_trees,
+    const int32_t* feature,
+    const float* threshold,
+    const int32_t* left,
+    const int32_t* right,
+    const float* value,
+    const uint8_t* default_left,
+    float lr,
+    float base_score,
+    float* out  // [n_samples * (n_features + 1)]
+) {
+    int32_t stride = n_features + 1;
+    auto work = [&](int32_t rs, int32_t re) {
+        for (int32_t i = rs; i < re; ++i) {
+            const float* x_row = X + static_cast<size_t>(i) * n_features;
+            float* o_row = out + static_cast<size_t>(i) * stride;
+            std::memset(o_row, 0, static_cast<size_t>(stride) * sizeof(float));
+            o_row[n_features] = base_score;
+            for (int32_t t = 0; t < n_trees; ++t) {
+                int32_t s = offsets[t];
+                int32_t n_nodes = offsets[t + 1] - s;
+                const int32_t* tf = feature + s;
+                const float* tth = threshold + s;
+                const int32_t* tl = left + s;
+                const int32_t* tr = right + s;
+                const float* tv = value + s;
+                const uint8_t* tdl = default_left + s;
+                int32_t node = 0;
+                o_row[n_features] += lr * tv[0];
+                for (int32_t step = 0; step < n_nodes; ++step) {
+                    int32_t f = tf[node];
+                    if (f < 0) break;
+                    float v = x_row[f];
+                    bool go_left = std::isnan(v) ? (tdl[node] == 1) : (v <= tth[node]);
+                    int32_t nxt = go_left ? tl[node] : tr[node];
+                    o_row[f] += lr * (tv[nxt] - tv[node]);
+                    node = nxt;
+                }
+            }
+        }
+    };
+    ThreadPool& pool = global_pool();
+    if (pool.num_threads() > 1 && n_samples >= 2048) {
+        int32_t n_chunks = std::min(pool.num_threads() * 2, (n_samples + 511) / 512);
+        int32_t chunk_sz = (n_samples + n_chunks - 1) / n_chunks;
+        pool.parallel_for(n_chunks, [&](int32_t c) {
+            int32_t rs = c * chunk_sz;
+            int32_t re = std::min(n_samples, rs + chunk_sz);
+            if (rs < re) work(rs, re);
+        });
+    } else {
+        work(0, n_samples);
     }
 }

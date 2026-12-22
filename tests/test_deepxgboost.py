@@ -376,6 +376,27 @@ def test_predict_contributions_sum_to_predictions():
     np.testing.assert_allclose(contribs.sum(axis=1), preds, atol=1e-4)
 
 
+def test_monotone_constraints_enforced():
+    rng = np.random.default_rng(77)
+    n = 300
+    X = rng.uniform(-3.0, 3.0, size=(n, 2)).astype(np.float32)
+    # Non-monotonic noisy target, but constrain feature 0 to be non-decreasing (+1)
+    y = (2.0 * X[:, 0] + np.sin(3.0 * X[:, 0]) + 0.5 * X[:, 1] + rng.normal(0, 0.2, size=n)).astype(np.float32)
+
+    model = DeepXGBoostRegressor(
+        n_estimators=40,
+        max_depth=4,
+        learning_rate=0.1,
+        monotone_constraints=(1, 0),
+        random_state=42,
+    ).fit(X, y)
+
+    grid = np.column_stack([np.linspace(-3.0, 3.0, 100, dtype=np.float32), np.zeros(100, dtype=np.float32)])
+    preds = model.predict(grid)
+    assert np.all(np.diff(preds) >= -1e-5), "Monotone non-decreasing constraint violated!"
+
+
+
 
 
 
