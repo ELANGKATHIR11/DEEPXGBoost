@@ -752,6 +752,8 @@ DXGB_API void quantize_features_cpp(
     }
 }
 
+
+
 DXGB_API int32_t fit_hist_tree_cpp(
     const uint8_t* X_q,
     int32_t n_samples,
@@ -1362,6 +1364,8 @@ DXGB_API void predict_mlp_cpp(
     }
 }
 
+
+
 DXGB_API void predict_contributions_cpp(
     const float* X,
     int32_t n_samples,
@@ -1421,6 +1425,8 @@ DXGB_API void predict_contributions_cpp(
         work(0, n_samples);
     }
 }
+
+
 
 // ============================================================================
 // Joint K-Class C++17 Softmax Gradient Boosting (scales to 50-100+ classes)
@@ -1660,5 +1666,165 @@ DXGB_API void predict_multiclass_cpp(
         });
     } else {
         work(0, n_samples);
+    }
+}
+
+// ============================================================================
+// ACOB v2.1: 6-Moment Histogram Covariance & Confidence-Guided Split Selection
+// ============================================================================
+// Quantities per bin: count, sum(g), sum(h), sum(g^2), sum(h^2), sum(g*h)
+// Reconstructs exact 4x4 sample covariance C_s of z_i = [1_L g, 1_L h, 1_R g, 1_R h]
+// in O(1) per candidate split with finite-population correction (n^2 / m) * (1 - m / n).
+
+DXGB_API void acob_pilot_eval_cpp(
+    const uint8_t* X_q,
+    const int32_t* sample_indices,
+    int32_t n_node,
+    int32_t n_features,
+    const float* grad,
+    const float* hess,
+    const int32_t* bin_offsets,
+    int32_t pilot_m,
+    double reg_lambda,
+    double reg_alpha,
+    double gamma_split,
+    double z_crit,               // e.g. z_{1 - delta/M}
+    uint64_t seed,
+    // Output: best certified split & stats
+    int32_t* out_best_feat,
+    int32_t* out_best_bin,
+    int32_t* out_certified,      // 1 if LCB(s1) > 0 && LCB(s1) > max_{s != s1} UCB(s)
+    double* out_best_gain,
+    double* out_best_var
+) {
+    *out_best_feat = -1;
+    *out_best_bin = -1;
+    *out_certified = 0;
+    *out_best_gain = -1e30;
+    *out_best_var = 0.0;
+
+    if (n_node < 4 || pilot_m < 4) return;
+    int32_t m = std::min(pilot_m, n_node);
+
+    // Simple random sample without replacement via partial Fisher-Yates
+    std::vector<int32_t> pool(sample_indices, sample_indices + n_node);
+    if (m < n_node) {
+        std::mt19937_64 rng(seed);
+        for (int32_t i = 0; i < m; ++i) {
+            int32_t j = i + static_cast<int32_t>(rng() % static_cast<uint64_t>(n_node - i));
+            std::swap(pool[i], pool[j]);
+        }
+    }
+
+    // Build 6-moment histograms per feature: G, H, G2, H2, GH (ignoring NAN_BIN for finite split eval)
+    std::vector<int32_t> h_off(n_features + 1, 0);
+    for (int32_t f = 0; f < n_features; ++f) {
+        int32_t n_e = bin_offsets[f + 1] - bin_offsets[f];
+        h_off[f + 1] = h_off[f] + ((n_e > 0) ? (n_e + 1) : 0);
+    }
+    int32_t total_bins = h_off[n_features];
+    if (total_bins < 2) return;
+
+    std::vector<double> mG(total_bins, 0.0), mH(total_bins, 0.0);
+    std::vector<double> mG2(total_bins, 0.0), mH2(total_bins, 0.0), mGH(total_bins, 0.0);
+
+    for (int32_t p = 0; p < m; ++p) {
+        int32_t row = pool[p];
+        double g = static_cast<double>(grad[row]);
+        double h = static_cast<double>(hess[row]);
+        double g2 = g * g, h2 = h * h, gh = g * h;
+        const uint8_t* x_row = X_q + static_cast<size_t>(row) * n_features;
+        for (int32_t f = 0; f < n_features; ++f) {
+            int32_t off = h_off[f];
+            if (h_off[f + 1] == off) continue;
+            uint8_t b = x_row[f];
+            if (b == NAN_BIN) continue;
+            mG[off + b] += g;
+            mH[off + b] += h;
+            mG2[off + b] += g2;
+            mH2[off + b] += h2;
+            mGH[off + b] += gh;
+        }
+    }
+
+    double scale = static_cast<double>(n_node) / static_cast<double>(m);
+    double fpc = (m < n_node) ? (static_cast<double>(n_node) * static_cast<double>(n_node) / static_cast<double>(m)) * (1.0 - static_cast<double>(m) / static_cast<double>(n_node)) : 0.0;
+    double inv_m = 1.0 / static_cast<double>(m);
+    double inv_m1 = (m > 1) ? (1.0 / static_cast<double>(m - 1)) : 0.0;
+
+    double best_gain = -1e30, best_lcb = -1e30, best_var = 0.0;
+    double second_ucb = -1e30;
+    int32_t best_f = -1, best_b = -1;
+
+    for (int32_t f = 0; f < n_features; ++f) {
+        int32_t off = h_off[f];
+        int32_t n_bins = h_off[f + 1] - off;
+        if (n_bins < 2) continue;
+
+        double tG = 0.0, tH = 0.0, tG2 = 0.0, tH2 = 0.0, tGH = 0.0;
+        for (int32_t b = 0; b < n_bins; ++b) {
+            tG += mG[off + b]; tH += mH[off + b];
+            tG2 += mG2[off + b]; tH2 += mH2[off + b]; tGH += mGH[off + b];
+        }
+
+        double lG = 0.0, lH = 0.0, lG2 = 0.0, lH2 = 0.0, lGH = 0.0;
+        for (int32_t b = 0; b < n_bins - 1; ++b) {
+            lG += mG[off + b]; lH += mH[off + b];
+            lG2 += mG2[off + b]; lH2 += mH2[off + b]; lGH += mGH[off + b];
+
+            double rG = tG - lG, rH = tH - lH;
+            double rG2 = tG2 - lG2, rH2 = tH2 - lH2, rGH = tGH - lGH;
+
+            // Estimated full-node totals
+            double GL = scale * lG, HL = scale * lH;
+            double GR = scale * rG, HR = scale * rH;
+            double GP = GL + GR, HP = HL + HR;
+
+            double UL = soft_threshold(GL, reg_alpha);
+            double UR = soft_threshold(GR, reg_alpha);
+            double UP = soft_threshold(GP, reg_alpha);
+            double AL = HL + reg_lambda, AR = HR + reg_lambda, AP = HP + reg_lambda;
+
+            double gain = 0.5 * ((UL * UL) / AL + (UR * UR) / AR - (UP * UP) / AP) - gamma_split;
+
+            // Exact C^1 gradient wrt theta = [GL, HL, GR, HR]
+            double d0 = (UL / AL) - (UP / AP);
+            double d1 = -(UL * UL) / (2.0 * AL * AL) + (UP * UP) / (2.0 * AP * AP);
+            double d2 = (UR / AR) - (UP / AP);
+            double d3 = -(UR * UR) / (2.0 * AR * AR) + (UP * UP) / (2.0 * AP * AP);
+
+            // O(1) variance reconstruction using disjoint L/R moments:
+            // d^T C d = (1/(m-1)) * (sum_L (d0 g + d1 h)^2 + sum_R (d2 g + d3 h)^2 - m * (mean(d^T z))^2)
+            double quad_L = d0 * d0 * lG2 + 2.0 * d0 * d1 * lGH + d1 * d1 * lH2;
+            double quad_R = d2 * d2 * rG2 + 2.0 * d2 * d3 * rGH + d3 * d3 * rH2;
+            double sum_dz = d0 * lG + d1 * lH + d2 * rG + d3 * rH;
+            double c_quad = std::max(0.0, (quad_L + quad_R - inv_m * sum_dz * sum_dz) * inv_m1);
+            double var = fpc * c_quad;
+            double half_w = z_crit * std::sqrt(var);
+            double lcb = gain - half_w;
+            double ucb = gain + half_w;
+
+            if (gain > best_gain) {
+                if (best_f != -1) {
+                    double prev_ucb = best_gain + z_crit * std::sqrt(best_var);
+                    if (prev_ucb > second_ucb) second_ucb = prev_ucb;
+                }
+                best_gain = gain;
+                best_lcb = lcb;
+                best_var = var;
+                best_f = f;
+                best_b = b;
+            } else if (ucb > second_ucb) {
+                second_ucb = ucb;
+            }
+        }
+    }
+
+    *out_best_feat = best_f;
+    *out_best_bin = best_b;
+    *out_best_gain = best_gain;
+    *out_best_var = best_var;
+    if (best_f != -1 && best_lcb > 0.0 && (second_ucb == -1e30 || best_lcb > second_ucb)) {
+        *out_certified = 1;
     }
 }
