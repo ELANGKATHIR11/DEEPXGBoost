@@ -1230,17 +1230,21 @@ DXGB_API void fit_mlp_cpp(
                 int32_t row = order[bi];
                 const float* xr = Xs.data() + static_cast<size_t>(row) * n_features;
 
-                // Forward: h = SiLU(x @ W1 + b1), y = h @ W2 + b2
+                // Cache-friendly contiguous forward: j-outer, h-inner (skips zero/NaN entries)
+                std::memcpy(h_pre.data(), out_b1, static_cast<size_t>(hidden_dim) * sizeof(float));
+                for (int32_t j = 0; j < n_features; ++j) {
+                    float xj = xr[j];
+                    if (xj == 0.0f) continue;
+                    const float* w1_row = out_W1 + j * hidden_dim;
+                    for (int32_t h = 0; h < hidden_dim; ++h) {
+                        h_pre[h] += xj * w1_row[h];
+                    }
+                }
                 float out = out_b2[0];
                 for (int32_t h = 0; h < hidden_dim; ++h) {
-                    float z = out_b1[h];
-                    const float* w1_col = out_W1 + h;
-                    for (int32_t j = 0; j < n_features; ++j) {
-                        z += xr[j] * w1_col[j * hidden_dim];
-                    }
+                    float z = h_pre[h];
                     float sig = 1.0f / (1.0f + std::exp(-std::max(-20.0f, std::min(20.0f, z))));
                     float act = z * sig;
-                    h_pre[h] = z;
                     h_sig[h] = sig;
                     h_act[h] = act;
                     out += act * out_W2[h];
@@ -1260,14 +1264,21 @@ DXGB_API void fit_mlp_cpp(
                 }
 
                 gb2 += d_out;
+                std::vector<float>& dh_buf = h_pre;  // reuse buffer (zero extra allocation)
                 for (int32_t h = 0; h < hidden_dim; ++h) {
                     gW2[h] += d_out * h_act[h];
-                    // d(SiLU)/dz = sig * (1 + z * (1 - sig))
                     float d_silu = h_sig[h] * (1.0f + h_pre[h] * (1.0f - h_sig[h]));
                     float dh = d_out * out_W2[h] * d_silu;
                     gb1[h] += dh;
-                    for (int32_t j = 0; j < n_features; ++j) {
-                        gW1[j * hidden_dim + h] += dh * xr[j];
+                    dh_buf[h] = dh;
+                }
+                // Cache-friendly contiguous backward: j-outer, h-inner (skips zero/NaN entries)
+                for (int32_t j = 0; j < n_features; ++j) {
+                    float xj = xr[j];
+                    if (xj == 0.0f) continue;
+                    float* gw1_row = gW1.data() + j * hidden_dim;
+                    for (int32_t h = 0; h < hidden_dim; ++h) {
+                        gw1_row[h] += xj * dh_buf[h];
                     }
                 }
             }
@@ -1313,28 +1324,41 @@ DXGB_API void predict_mlp_cpp(
     float scale,
     float* out
 ) {
-    std::vector<float> z_row(n_features);
-    for (int32_t i = 0; i < n_samples; ++i) {
-        const float* xr = X + static_cast<size_t>(i) * n_features;
-        for (int32_t j = 0; j < n_features; ++j) {
-            float v = xr[j];
-            if (std::isnan(v) || !std::isfinite(v)) {
-                z_row[j] = 0.0f;
-            } else {
-                float z = (v - mean[j]) * inv_std[j];
-                z_row[j] = std::max(-6.0f, std::min(6.0f, z));
-            }
-        }
-        float acc = b2[0];
-        for (int32_t h = 0; h < hidden_dim; ++h) {
-            float z = b1[h];
+    auto work = [&](int32_t rs, int32_t re) {
+        std::vector<float> h_buf(hidden_dim);
+        for (int32_t i = rs; i < re; ++i) {
+            const float* xr = X + static_cast<size_t>(i) * n_features;
+            std::memcpy(h_buf.data(), b1, static_cast<size_t>(hidden_dim) * sizeof(float));
             for (int32_t j = 0; j < n_features; ++j) {
-                z += z_row[j] * W1[j * hidden_dim + h];
+                float v = xr[j];
+                if (std::isnan(v) || !std::isfinite(v)) continue;
+                float z = std::max(-6.0f, std::min(6.0f, (v - mean[j]) * inv_std[j]));
+                if (z == 0.0f) continue;
+                const float* w1_row = W1 + j * hidden_dim;
+                for (int32_t h = 0; h < hidden_dim; ++h) {
+                    h_buf[h] += z * w1_row[h];
+                }
             }
-            float sig = 1.0f / (1.0f + std::exp(-std::max(-20.0f, std::min(20.0f, z))));
-            acc += (z * sig) * W2[h];
+            float acc = b2[0];
+            for (int32_t h = 0; h < hidden_dim; ++h) {
+                float z = h_buf[h];
+                float sig = 1.0f / (1.0f + std::exp(-std::max(-20.0f, std::min(20.0f, z))));
+                acc += (z * sig) * W2[h];
+            }
+            out[i] += scale * acc;
         }
-        out[i] += scale * acc;
+    };
+    ThreadPool& pool = global_pool();
+    if (pool.num_threads() > 1 && n_samples >= 2048) {
+        int32_t n_chunks = std::min(pool.num_threads() * 2, (n_samples + 511) / 512);
+        int32_t chunk_sz = (n_samples + n_chunks - 1) / n_chunks;
+        pool.parallel_for(n_chunks, [&](int32_t c) {
+            int32_t rs = c * chunk_sz;
+            int32_t re = std::min(n_samples, rs + chunk_sz);
+            if (rs < re) work(rs, re);
+        });
+    } else {
+        work(0, n_samples);
     }
 }
 
