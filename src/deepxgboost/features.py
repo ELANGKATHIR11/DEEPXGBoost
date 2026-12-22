@@ -160,7 +160,7 @@ class HierarchicalEBEncoder:
             g = float(np.average(y32, weights=w32))
             p_arr = np.full(len(vals), g, dtype=np.float32)
             self._fallback = g
-        elif np.isscalar(prior):
+        elif isinstance(prior, (int, float, np.number)):
             p_arr = np.full(len(vals), float(prior), dtype=np.float32)
             self._fallback = float(prior)
         else:
@@ -189,7 +189,7 @@ class HierarchicalEBEncoder:
         n_u = len(self._uniq)
         if prior is None:
             p_arr = np.full(len(vals), self._fallback, dtype=np.float32)
-        elif np.isscalar(prior):
+        elif isinstance(prior, (int, float, np.number)):
             p_arr = np.full(len(vals), float(prior), dtype=np.float32)
         else:
             p_arr = np.asarray(prior, dtype=np.float32)

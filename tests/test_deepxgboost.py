@@ -387,6 +387,8 @@ def test_monotone_constraints_enforced():
         n_estimators=40,
         max_depth=4,
         learning_rate=0.1,
+        subsample=1.0,
+        colsample_bytree=1.0,
         monotone_constraints=(1, 0),
         random_state=42,
     ).fit(X, y)
