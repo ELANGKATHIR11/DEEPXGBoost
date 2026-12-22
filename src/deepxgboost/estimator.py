@@ -11,9 +11,11 @@ from ._cpp_backend import (
     HAS_CPP,
     fit_ensemble_cpp,
     fit_mlp_cpp,
+    fit_multiclass_cpp,
     predict_contributions_cpp,
     predict_ensemble_cpp,
     predict_mlp_cpp,
+    predict_multiclass_cpp,
 )
 from .objectives import (
     BaseObjective,
@@ -826,31 +828,68 @@ class DeepXGBoostClassifier(DeepXGBoostRegressor):
             )
             return self
 
-        # Multiclass path (K >= 3 or arbitrary labels): fast C++ One-vs-Rest ensembles + softmax
+        # Joint K-Class C++ Softmax path (scales to 50-100+ classes in one C++ call)
         self._is_multiclass = True
         self._ovr_models = []
         X32 = self._validate_X(X, allow_empty=False)
-        self.n_features_in_ = X32.shape[1]
+        n_samples, n_features = X32.shape
+        self.n_features_in_ = n_features
+        n_classes = len(uniq)
+        y_cls = np.searchsorted(uniq, y_arr).astype(np.int32)
+
+        sw32: np.ndarray | None = None
+        if sample_weight is not None:
+            sw32 = np.asarray(sample_weight, dtype=np.float32)
+            if sw32.ndim != 1 or len(sw32) != n_samples:
+                raise ValueError(f"sample_weight must be 1D with length {n_samples}.")
+
+        if HAS_CPP and self.max_depth <= 20:
+            bin_edges = compute_bin_edges(X32, max_bin=self.max_bin)
+            X_q = quantize_features(X32, bin_edges)
+            offsets, feat, thresh, left, right, val, dl, gain = fit_multiclass_cpp(
+                X=X32,
+                X_q=X_q,
+                y_cls=y_cls,
+                sample_weight=sw32,
+                bin_edges=bin_edges,
+                n_classes=n_classes,
+                n_estimators=self.n_estimators,
+                lr=self.learning_rate,
+                max_depth=self.max_depth,
+                min_child_weight=self.min_child_weight,
+                subsample=self.subsample,
+                colsample_bytree=self.colsample_bytree,
+                reg_lambda=self.reg_lambda,
+                reg_alpha=self.reg_alpha,
+                gamma=self.gamma,
+                seed=self.random_state,
+            )
+            n_trees = len(offsets) - 1
+            self.trees_ = [
+                CompactHistTree(
+                    feature=feat[offsets[i] : offsets[i + 1]],
+                    threshold=thresh[offsets[i] : offsets[i + 1]],
+                    left=left[offsets[i] : offsets[i + 1]],
+                    right=right[offsets[i] : offsets[i + 1]],
+                    value=val[offsets[i] : offsets[i + 1]],
+                    default_left=dl[offsets[i] : offsets[i + 1]],
+                    gain=gain[offsets[i] : offsets[i + 1]],
+                )
+                for i in range(n_trees)
+            ]
+            self._flat_cache = (offsets, feat, thresh, left, right, val, dl)
+            self._is_fitted = True
+            return self
+
+        # Pure-NumPy fallback (OvR)
         base_params = self.get_params()
         base_params["objective"] = "binary_logloss"
-
         for k_idx, cls_val in enumerate(uniq):
             y_bin = (y_arr == cls_val).astype(np.float32)
             p_k = dict(base_params)
             p_k["random_state"] = self.random_state + k_idx * 997
             m_k = DeepXGBoostRegressor(**p_k)
-            es_k = None
-            if eval_set is not None:
-                es_k = (eval_set[0], (np.asarray(eval_set[1]) == cls_val).astype(np.float32))
-            m_k._fit_core(
-                X=X32,
-                y=y_bin,
-                sample_weight=sample_weight,
-                base_margin=None,
-                eval_set=es_k,
-                early_stopping_rounds=early_stopping_rounds,
-                is_binary=True,
-            )
+            m_k._fit_core(X=X32, y=y_bin, sample_weight=sw32, is_binary=True)
             self._ovr_models.append(m_k)
 
         self._is_fitted = True
@@ -867,6 +906,11 @@ class DeepXGBoostClassifier(DeepXGBoostRegressor):
                 )
             if X32.shape[0] == 0:
                 return np.empty((0, len(self.classes_)), dtype=np.float32)
+            if HAS_CPP and self._flat_cache is not None and not self._ovr_models:
+                c_off, c_feat, c_th, c_le, c_ri, c_va, c_dl = self._flat_cache
+                return predict_multiclass_cpp(
+                    X32, len(self.classes_), c_off, c_feat, c_th, c_le, c_ri, c_va, c_dl, self.learning_rate
+                )
             logits = np.column_stack([m._predict_raw(X32) for m in self._ovr_models]).astype(np.float32)
             logits -= logits.max(axis=1, keepdims=True)
             exps = np.exp(np.clip(logits, -30.0, 0.0))

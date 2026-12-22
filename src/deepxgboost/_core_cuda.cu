@@ -1,8 +1,8 @@
-// Optional CUDA histogram accumulation kernel for DEEPXGBoost (1M+ row datasets).
-// Build on Windows:
-//   nvcc -O3 -shared src/deepxgboost/_core_cuda.cu -o src/deepxgboost/_core_cuda.dll
-// Build on Linux:
-//   nvcc -O3 -shared -Xcompiler -fPIC src/deepxgboost/_core_cuda.cu -o src/deepxgboost/_core_cuda.so
+// CUDA 12/13 GPU Histogram Engine for DEEPXGBoost (1M+ row datasets).
+// Build on Linux/WSL:
+//   nvcc -O3 -arch=sm_75 -shared -Xcompiler -fPIC src/deepxgboost/_core_cuda.cu -o src/deepxgboost/_core_cuda.so
+// Build on Windows (requires MSVC cl.exe):
+//   nvcc -O3 -arch=sm_75 -shared src/deepxgboost/_core_cuda.cu -o src/deepxgboost/_core_cuda.dll
 
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -15,6 +15,21 @@
 
 constexpr uint8_t NAN_BIN = 255;
 
+struct CudaHistCtx {
+    uint8_t* d_X_q = nullptr;
+    int32_t* d_row_idx = nullptr;
+    float* d_grad = nullptr;
+    float* d_hess = nullptr;
+    int32_t* d_hist_offsets = nullptr;
+    double* d_G = nullptr;
+    double* d_H = nullptr;
+    double* d_G_nan = nullptr;
+    double* d_H_nan = nullptr;
+    int32_t n_samples = 0;
+    int32_t n_features = 0;
+    int32_t total_bins = 0;
+};
+
 __global__ void build_hist_kernel(
     const uint8_t* __restrict__ X_q,
     const int32_t* __restrict__ row_idx,
@@ -23,7 +38,6 @@ __global__ void build_hist_kernel(
     const int32_t* __restrict__ hist_offsets,
     int32_t n_sub,
     int32_t n_features,
-    int32_t total_bins,
     double* __restrict__ out_G,
     double* __restrict__ out_H,
     double* __restrict__ out_G_nan,
@@ -54,4 +68,89 @@ DXGB_CUDA_API int32_t cuda_device_count() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess) return 0;
     return count;
+}
+
+DXGB_CUDA_API void* cuda_create_ctx(
+    const uint8_t* h_X_q,
+    int32_t n_samples,
+    int32_t n_features,
+    const int32_t* h_hist_offsets,
+    int32_t total_bins
+) {
+    if (cuda_device_count() <= 0) return nullptr;
+    auto* ctx = new CudaHistCtx();
+    ctx->n_samples = n_samples;
+    ctx->n_features = n_features;
+    ctx->total_bins = total_bins;
+
+    size_t x_bytes = static_cast<size_t>(n_samples) * n_features * sizeof(uint8_t);
+    if (cudaMalloc(&ctx->d_X_q, x_bytes) != cudaSuccess ||
+        cudaMalloc(&ctx->d_row_idx, static_cast<size_t>(n_samples) * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&ctx->d_grad, static_cast<size_t>(n_samples) * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&ctx->d_hess, static_cast<size_t>(n_samples) * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&ctx->d_hist_offsets, static_cast<size_t>(n_features + 1) * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&ctx->d_G, static_cast<size_t>(total_bins) * sizeof(double)) != cudaSuccess ||
+        cudaMalloc(&ctx->d_H, static_cast<size_t>(total_bins) * sizeof(double)) != cudaSuccess ||
+        cudaMalloc(&ctx->d_G_nan, static_cast<size_t>(n_features) * sizeof(double)) != cudaSuccess ||
+        cudaMalloc(&ctx->d_H_nan, static_cast<size_t>(n_features) * sizeof(double)) != cudaSuccess) {
+        delete ctx;
+        return nullptr;
+    }
+
+    cudaMemcpy(ctx->d_X_q, h_X_q, x_bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(ctx->d_hist_offsets, h_hist_offsets, static_cast<size_t>(n_features + 1) * sizeof(int32_t), cudaMemcpyHostToDevice);
+    return ctx;
+}
+
+DXGB_CUDA_API int32_t cuda_build_hist(
+    void* handle,
+    const int32_t* h_row_idx,
+    int32_t n_sub,
+    const float* h_grad,
+    const float* h_hess,
+    double* h_out_G,
+    double* h_out_H,
+    double* h_out_G_nan,
+    double* h_out_H_nan
+) {
+    if (handle == nullptr) return -1;
+    auto* ctx = static_cast<CudaHistCtx*>(handle);
+
+    cudaMemcpy(ctx->d_row_idx, h_row_idx, static_cast<size_t>(n_sub) * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(ctx->d_grad, h_grad, static_cast<size_t>(ctx->n_samples) * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(ctx->d_hess, h_hess, static_cast<size_t>(ctx->n_samples) * sizeof(float), cudaMemcpyHostToDevice);
+
+    cudaMemset(ctx->d_G, 0, static_cast<size_t>(ctx->total_bins) * sizeof(double));
+    cudaMemset(ctx->d_H, 0, static_cast<size_t>(ctx->total_bins) * sizeof(double));
+    cudaMemset(ctx->d_G_nan, 0, static_cast<size_t>(ctx->n_features) * sizeof(double));
+    cudaMemset(ctx->d_H_nan, 0, static_cast<size_t>(ctx->n_features) * sizeof(double));
+
+    constexpr int32_t BLOCK = 256;
+    int32_t grid = (n_sub + BLOCK - 1) / BLOCK;
+    build_hist_kernel<<<grid, BLOCK>>>(
+        ctx->d_X_q, ctx->d_row_idx, ctx->d_grad, ctx->d_hess, ctx->d_hist_offsets,
+        n_sub, ctx->n_features, ctx->d_G, ctx->d_H, ctx->d_G_nan, ctx->d_H_nan
+    );
+    if (cudaDeviceSynchronize() != cudaSuccess) return -2;
+
+    cudaMemcpy(h_out_G, ctx->d_G, static_cast<size_t>(ctx->total_bins) * sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_out_H, ctx->d_H, static_cast<size_t>(ctx->total_bins) * sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_out_G_nan, ctx->d_G_nan, static_cast<size_t>(ctx->n_features) * sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_out_H_nan, ctx->d_H_nan, static_cast<size_t>(ctx->n_features) * sizeof(double), cudaMemcpyDeviceToHost);
+    return 0;
+}
+
+DXGB_CUDA_API void cuda_destroy_ctx(void* handle) {
+    if (handle == nullptr) return;
+    auto* ctx = static_cast<CudaHistCtx*>(handle);
+    cudaFree(ctx->d_X_q);
+    cudaFree(ctx->d_row_idx);
+    cudaFree(ctx->d_grad);
+    cudaFree(ctx->d_hess);
+    cudaFree(ctx->d_hist_offsets);
+    cudaFree(ctx->d_G);
+    cudaFree(ctx->d_H);
+    cudaFree(ctx->d_G_nan);
+    cudaFree(ctx->d_H_nan);
+    delete ctx;
 }

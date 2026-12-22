@@ -84,6 +84,21 @@ if _LIB_PATH.exists():
         ]
         _lib.predict_contributions_cpp.restype = None
 
+        _lib.fit_multiclass_cpp.argtypes = [
+            _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_I32, _C_I32, _C_I32,
+            _C_VOID_P, _C_VOID_P, _C_I32, _C_F32, _C_I32, _C_F64, _C_F64, _C_F64,
+            _C_F64, _C_F64, _C_F64, _C_U64,
+            _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_VOID_P,
+        ]
+        _lib.fit_multiclass_cpp.restype = _C_I32
+
+        _lib.predict_multiclass_cpp.argtypes = [
+            _C_VOID_P, _C_I32, _C_I32, _C_I32, _C_VOID_P, _C_I32,
+            _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_VOID_P, _C_VOID_P,
+            _C_F32, _C_VOID_P,
+        ]
+        _lib.predict_multiclass_cpp.restype = None
+
         _LIB = _lib
         HAS_CPP = True
     except (OSError, AttributeError):
@@ -406,5 +421,95 @@ def predict_contributions_cpp(
         feature.ctypes.data, threshold.ctypes.data, left.ctypes.data, right.ctypes.data,
         value.ctypes.data, default_left.ctypes.data,
         float(lr), float(base_score), out.ctypes.data,
+    )
+    return out
+
+
+def fit_multiclass_cpp(
+    X: np.ndarray,
+    X_q: np.ndarray,
+    y_cls: np.ndarray,
+    sample_weight: np.ndarray | None,
+    bin_edges: list[np.ndarray],
+    n_classes: int,
+    n_estimators: int,
+    lr: float,
+    max_depth: int,
+    min_child_weight: float,
+    subsample: float,
+    colsample_bytree: float,
+    reg_lambda: float,
+    reg_alpha: float,
+    gamma: float,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    assert _LIB is not None
+    X_c = np.ascontiguousarray(X, dtype=np.float32)
+    X_q_c = np.ascontiguousarray(X_q, dtype=np.uint8)
+    y_c = np.ascontiguousarray(y_cls, dtype=np.int32)
+    sw_c = np.ascontiguousarray(sample_weight, dtype=np.float32) if sample_weight is not None else None
+    be_flat, be_off = pack_bin_edges(bin_edges)
+
+    max_nodes_per_tree = (1 << (max_depth + 1)) - 1
+    total_trees_max = n_estimators * n_classes
+    cap = max(1, total_trees_max * max_nodes_per_tree)
+
+    out_offsets = np.zeros(total_trees_max + 1, dtype=np.int32)
+    out_feat = np.empty(cap, dtype=np.int32)
+    out_thresh = np.empty(cap, dtype=np.float32)
+    out_left = np.empty(cap, dtype=np.int32)
+    out_right = np.empty(cap, dtype=np.int32)
+    out_val = np.empty(cap, dtype=np.float32)
+    out_dl = np.empty(cap, dtype=np.uint8)
+    out_gain = np.empty(cap, dtype=np.float32)
+
+    n_trees = _LIB.fit_multiclass_cpp(
+        X_c.ctypes.data, X_q_c.ctypes.data, y_c.ctypes.data,
+        sw_c.ctypes.data if sw_c is not None else 0,
+        X_c.shape[0], X_c.shape[1], n_classes,
+        be_flat.ctypes.data, be_off.ctypes.data,
+        n_estimators, float(lr), max_depth, float(min_child_weight),
+        float(subsample), float(colsample_bytree), float(reg_lambda), float(reg_alpha), float(gamma),
+        int(seed) & 0xFFFFFFFFFFFFFFFF,
+        out_offsets.ctypes.data, out_feat.ctypes.data, out_thresh.ctypes.data,
+        out_left.ctypes.data, out_right.ctypes.data, out_val.ctypes.data,
+        out_dl.ctypes.data, out_gain.ctypes.data,
+    )
+    offsets_used = out_offsets[: n_trees + 1].copy()
+    total_nodes = int(offsets_used[-1])
+    return (
+        offsets_used,
+        out_feat[:total_nodes].copy(),
+        out_thresh[:total_nodes].copy(),
+        out_left[:total_nodes].copy(),
+        out_right[:total_nodes].copy(),
+        out_val[:total_nodes].copy(),
+        out_dl[:total_nodes].copy(),
+        out_gain[:total_nodes].copy(),
+    )
+
+
+def predict_multiclass_cpp(
+    X: np.ndarray,
+    n_classes: int,
+    offsets: np.ndarray,
+    feature: np.ndarray,
+    threshold: np.ndarray,
+    left: np.ndarray,
+    right: np.ndarray,
+    value: np.ndarray,
+    default_left: np.ndarray,
+    lr: float,
+) -> np.ndarray:
+    assert _LIB is not None
+    X_c = np.ascontiguousarray(X, dtype=np.float32)
+    n_samples, n_features = X_c.shape
+    out = np.empty((n_samples, n_classes), dtype=np.float32)
+    n_trees = len(offsets) - 1
+    _LIB.predict_multiclass_cpp(
+        X_c.ctypes.data, n_samples, n_features, n_classes,
+        offsets.ctypes.data, n_trees,
+        feature.ctypes.data, threshold.ctypes.data, left.ctypes.data, right.ctypes.data,
+        value.ctypes.data, default_left.ctypes.data, float(lr), out.ctypes.data,
     )
     return out
