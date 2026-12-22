@@ -750,6 +750,247 @@ DXGB_API void quantize_features_cpp(
     }
 }
 
+// ============================================================================
+// Joint K-Class C++17 Softmax Gradient Boosting (scales to 50-100+ classes)
+// ============================================================================
+
+DXGB_API int32_t fit_multiclass_cpp(
+    const float* X,
+    const uint8_t* X_q,
+    const int32_t* y_cls,        // integer class labels in [0, n_classes)
+    const float* sample_weight,  // nullable
+    int32_t n_samples,
+    int32_t n_features,
+    int32_t n_classes,
+    const float* bin_edges,
+    const int32_t* bin_offsets,
+    int32_t n_estimators,
+    float lr,
+    int32_t max_depth,
+    double min_child_weight,
+    double subsample,
+    double colsample_bytree,
+    double reg_lambda,
+    double reg_alpha,
+    double gamma,
+    uint64_t seed,
+    // Pre-allocated flat output buffers (capacity = n_estimators * n_classes * ((1<<(max_depth+1))-1))
+    int32_t* out_offsets,  // size n_estimators * n_classes + 1
+    int32_t* out_feature,
+    float* out_threshold,
+    int32_t* out_left,
+    int32_t* out_right,
+    float* out_value,
+    uint8_t* out_default_left,
+    float* out_gain
+) {
+    std::mt19937_64 rng(seed);
+    int32_t n_sub = (subsample < 1.0) ? std::max(1, static_cast<int32_t>(std::llround(subsample * n_samples))) : n_samples;
+    int32_t n_col = (colsample_bytree < 1.0) ? std::max(1, static_cast<int32_t>(std::llround(colsample_bytree * n_features))) : n_features;
+
+    std::vector<int32_t> row_pool(n_samples);
+    for (int32_t i = 0; i < n_samples; ++i) row_pool[i] = i;
+    std::vector<int32_t> col_pool(n_features);
+    for (int32_t j = 0; j < n_features; ++j) col_pool[j] = j;
+
+    // Joint logits matrix [n_samples * n_classes]
+    std::vector<float> logits(static_cast<size_t>(n_samples) * n_classes, 0.0f);
+    std::vector<float> probs(static_cast<size_t>(n_samples) * n_classes, 0.0f);
+    std::vector<float> grad(n_samples);
+    std::vector<float> hess(n_samples);
+    std::vector<float> leaf_buf(n_samples);
+    std::vector<uint8_t> in_bag(n_samples);
+
+    out_offsets[0] = 0;
+    int32_t cursor = 0;
+    int32_t tree_idx = 0;
+
+    for (int32_t t = 0; t < n_estimators; ++t) {
+        // Compute joint softmax probabilities across all K classes per row
+        for (int32_t i = 0; i < n_samples; ++i) {
+            const float* lr_row = logits.data() + static_cast<size_t>(i) * n_classes;
+            float* pr_row = probs.data() + static_cast<size_t>(i) * n_classes;
+            float max_z = lr_row[0];
+            for (int32_t k = 1; k < n_classes; ++k) {
+                if (lr_row[k] > max_z) max_z = lr_row[k];
+            }
+            float sum_e = 0.0f;
+            for (int32_t k = 0; k < n_classes; ++k) {
+                float e = std::exp(std::max(-30.0f, lr_row[k] - max_z));
+                pr_row[k] = e;
+                sum_e += e;
+            }
+            float inv_s = 1.0f / std::max(sum_e, 1e-12f);
+            for (int32_t k = 0; k < n_classes; ++k) pr_row[k] *= inv_s;
+        }
+
+        // Row subsampling shared across classes in this round
+        if (n_sub < n_samples) {
+            for (int32_t i = 0; i < n_sub; ++i) {
+                int32_t j = i + static_cast<int32_t>(rng() % static_cast<uint64_t>(n_samples - i));
+                std::swap(row_pool[i], row_pool[j]);
+            }
+            in_bag.assign(n_samples, 0);
+            for (int32_t i = 0; i < n_sub; ++i) in_bag[row_pool[i]] = 1;
+        }
+
+        for (int32_t k = 0; k < n_classes; ++k) {
+            if (n_col < n_features) {
+                for (int32_t i = 0; i < n_col; ++i) {
+                    int32_t j = i + static_cast<int32_t>(rng() % static_cast<uint64_t>(n_features - i));
+                    std::swap(col_pool[i], col_pool[j]);
+                }
+            }
+
+            // Exact 2nd-order softmax gradient & diagonal Hessian: h = 2 * p * (1 - p)
+            for (int32_t i = 0; i < n_samples; ++i) {
+                float p = probs[static_cast<size_t>(i) * n_classes + k];
+                float g = p - ((y_cls[i] == k) ? 1.0f : 0.0f);
+                float h = std::max(2.0f * p * (1.0f - p), 1e-6f);
+                if (sample_weight != nullptr) {
+                    float w = sample_weight[i];
+                    g *= w;
+                    h *= w;
+                }
+                grad[i] = g;
+                hess[i] = h;
+            }
+
+            TreeBuilder tb;
+            tb.X_q = X_q;
+            tb.n_samples = n_samples;
+            tb.n_features = n_features;
+            tb.grad = grad.data();
+            tb.hess = hess.data();
+            tb.bin_edges = bin_edges;
+            tb.bin_offsets = bin_offsets;
+            tb.feat_indices = col_pool.data();
+            tb.n_cand_feats = n_col;
+            tb.max_depth = max_depth;
+            tb.min_child_weight = min_child_weight;
+            tb.reg_lambda = reg_lambda;
+            tb.reg_alpha = reg_alpha;
+            tb.gamma = gamma;
+            tb.out_feature = out_feature + cursor;
+            tb.out_threshold = out_threshold + cursor;
+            tb.out_left = out_left + cursor;
+            tb.out_right = out_right + cursor;
+            tb.out_value = out_value + cursor;
+            tb.out_default_left = out_default_left + cursor;
+            tb.out_gain = out_gain + cursor;
+            tb.train_leaf_out = leaf_buf.data();
+
+            tb.init_hist_layout();
+            tb.idx.assign(row_pool.begin(), row_pool.begin() + n_sub);
+
+            double G_root = 0.0, H_root = 0.0;
+            for (int32_t i = 0; i < n_sub; ++i) {
+                G_root += static_cast<double>(grad[tb.idx[i]]);
+                H_root += static_cast<double>(hess[tb.idx[i]]);
+            }
+            tb.build_node(0, n_sub, 0, nullptr, G_root, H_root);
+            int32_t n_nodes = tb.n_nodes;
+
+            if (n_sub < n_samples) {
+                for (int32_t i = 0; i < n_samples; ++i) {
+                    if (!in_bag[i]) {
+                        float v = 0.0f;
+                        predict_single_row_add(
+                            X + static_cast<size_t>(i) * n_features,
+                            out_feature + cursor,
+                            out_threshold + cursor,
+                            out_left + cursor,
+                            out_right + cursor,
+                            out_value + cursor,
+                            out_default_left + cursor,
+                            n_nodes,
+                            1.0f,
+                            v
+                        );
+                        leaf_buf[i] = v;
+                    }
+                }
+            }
+
+            for (int32_t i = 0; i < n_samples; ++i) {
+                logits[static_cast<size_t>(i) * n_classes + k] += lr * leaf_buf[i];
+            }
+
+            cursor += n_nodes;
+            ++tree_idx;
+            out_offsets[tree_idx] = cursor;
+        }
+    }
+    return tree_idx;
+}
+
+DXGB_API void predict_multiclass_cpp(
+    const float* X,
+    int32_t n_samples,
+    int32_t n_features,
+    int32_t n_classes,
+    const int32_t* offsets,
+    int32_t n_trees,
+    const int32_t* feature,
+    const float* threshold,
+    const int32_t* left,
+    const int32_t* right,
+    const float* value,
+    const uint8_t* default_left,
+    float lr,
+    float* out_proba  // [n_samples * n_classes]
+) {
+    auto work = [&](int32_t rs, int32_t re) {
+        std::vector<float> row_logits(n_classes);
+        for (int32_t i = rs; i < re; ++i) {
+            const float* x_row = X + static_cast<size_t>(i) * n_features;
+            std::fill(row_logits.begin(), row_logits.end(), 0.0f);
+            for (int32_t t = 0; t < n_trees; ++t) {
+                int32_t k = t % n_classes;
+                int32_t s = offsets[t];
+                int32_t n_nodes = offsets[t + 1] - s;
+                predict_single_row_add(
+                    x_row,
+                    feature + s,
+                    threshold + s,
+                    left + s,
+                    right + s,
+                    value + s,
+                    default_left + s,
+                    n_nodes,
+                    lr,
+                    row_logits[k]
+                );
+            }
+            float max_z = row_logits[0];
+            for (int32_t k = 1; k < n_classes; ++k) {
+                if (row_logits[k] > max_z) max_z = row_logits[k];
+            }
+            float sum_e = 0.0f;
+            float* dst = out_proba + static_cast<size_t>(i) * n_classes;
+            for (int32_t k = 0; k < n_classes; ++k) {
+                float e = std::exp(std::max(-30.0f, row_logits[k] - max_z));
+                dst[k] = e;
+                sum_e += e;
+            }
+            float inv_s = 1.0f / std::max(sum_e, 1e-12f);
+            for (int32_t k = 0; k < n_classes; ++k) dst[k] *= inv_s;
+        }
+    };
+    ThreadPool& pool = global_pool();
+    if (pool.num_threads() > 1 && n_samples >= 2048) {
+        int32_t n_chunks = std::min(pool.num_threads() * 2, (n_samples + 511) / 512);
+        int32_t chunk_sz = (n_samples + n_chunks - 1) / n_chunks;
+        pool.parallel_for(n_chunks, [&](int32_t c) {
+            int32_t rs = c * chunk_sz;
+            int32_t re = std::min(n_samples, rs + chunk_sz);
+            if (rs < re) work(rs, re);
+        });
+    } else {
+        work(0, n_samples);
+    }
+}
+
 DXGB_API int32_t fit_hist_tree_cpp(
     const uint8_t* X_q,
     int32_t n_samples,
@@ -1380,6 +1621,247 @@ DXGB_API void predict_contributions_cpp(
                     node = nxt;
                 }
             }
+        }
+    };
+    ThreadPool& pool = global_pool();
+    if (pool.num_threads() > 1 && n_samples >= 2048) {
+        int32_t n_chunks = std::min(pool.num_threads() * 2, (n_samples + 511) / 512);
+        int32_t chunk_sz = (n_samples + n_chunks - 1) / n_chunks;
+        pool.parallel_for(n_chunks, [&](int32_t c) {
+            int32_t rs = c * chunk_sz;
+            int32_t re = std::min(n_samples, rs + chunk_sz);
+            if (rs < re) work(rs, re);
+        });
+    } else {
+        work(0, n_samples);
+    }
+}
+
+// ============================================================================
+// Joint K-Class C++17 Softmax Gradient Boosting (scales to 50-100+ classes)
+// ============================================================================
+
+DXGB_API int32_t fit_multiclass_cpp(
+    const float* X,
+    const uint8_t* X_q,
+    const int32_t* y_cls,        // integer class labels in [0, n_classes)
+    const float* sample_weight,  // nullable
+    int32_t n_samples,
+    int32_t n_features,
+    int32_t n_classes,
+    const float* bin_edges,
+    const int32_t* bin_offsets,
+    int32_t n_estimators,
+    float lr,
+    int32_t max_depth,
+    double min_child_weight,
+    double subsample,
+    double colsample_bytree,
+    double reg_lambda,
+    double reg_alpha,
+    double gamma,
+    uint64_t seed,
+    // Pre-allocated flat output buffers (capacity = n_estimators * n_classes * ((1<<(max_depth+1))-1))
+    int32_t* out_offsets,  // size n_estimators * n_classes + 1
+    int32_t* out_feature,
+    float* out_threshold,
+    int32_t* out_left,
+    int32_t* out_right,
+    float* out_value,
+    uint8_t* out_default_left,
+    float* out_gain
+) {
+    std::mt19937_64 rng(seed);
+    int32_t n_sub = (subsample < 1.0) ? std::max(1, static_cast<int32_t>(std::llround(subsample * n_samples))) : n_samples;
+    int32_t n_col = (colsample_bytree < 1.0) ? std::max(1, static_cast<int32_t>(std::llround(colsample_bytree * n_features))) : n_features;
+
+    std::vector<int32_t> row_pool(n_samples);
+    for (int32_t i = 0; i < n_samples; ++i) row_pool[i] = i;
+    std::vector<int32_t> col_pool(n_features);
+    for (int32_t j = 0; j < n_features; ++j) col_pool[j] = j;
+
+    // Joint logits matrix [n_samples * n_classes]
+    std::vector<float> logits(static_cast<size_t>(n_samples) * n_classes, 0.0f);
+    std::vector<float> probs(static_cast<size_t>(n_samples) * n_classes, 0.0f);
+    std::vector<float> grad(n_samples);
+    std::vector<float> hess(n_samples);
+    std::vector<float> leaf_buf(n_samples);
+    std::vector<uint8_t> in_bag(n_samples);
+
+    out_offsets[0] = 0;
+    int32_t cursor = 0;
+    int32_t tree_idx = 0;
+
+    for (int32_t t = 0; t < n_estimators; ++t) {
+        // Compute joint softmax probabilities across all K classes per row
+        for (int32_t i = 0; i < n_samples; ++i) {
+            const float* lr_row = logits.data() + static_cast<size_t>(i) * n_classes;
+            float* pr_row = probs.data() + static_cast<size_t>(i) * n_classes;
+            float max_z = lr_row[0];
+            for (int32_t k = 1; k < n_classes; ++k) {
+                if (lr_row[k] > max_z) max_z = lr_row[k];
+            }
+            float sum_e = 0.0f;
+            for (int32_t k = 0; k < n_classes; ++k) {
+                float e = std::exp(std::max(-30.0f, lr_row[k] - max_z));
+                pr_row[k] = e;
+                sum_e += e;
+            }
+            float inv_s = 1.0f / std::max(sum_e, 1e-12f);
+            for (int32_t k = 0; k < n_classes; ++k) pr_row[k] *= inv_s;
+        }
+
+        // Row subsampling shared across classes in this round
+        if (n_sub < n_samples) {
+            for (int32_t i = 0; i < n_sub; ++i) {
+                int32_t j = i + static_cast<int32_t>(rng() % static_cast<uint64_t>(n_samples - i));
+                std::swap(row_pool[i], row_pool[j]);
+            }
+            in_bag.assign(n_samples, 0);
+            for (int32_t i = 0; i < n_sub; ++i) in_bag[row_pool[i]] = 1;
+        }
+
+        for (int32_t k = 0; k < n_classes; ++k) {
+            if (n_col < n_features) {
+                for (int32_t i = 0; i < n_col; ++i) {
+                    int32_t j = i + static_cast<int32_t>(rng() % static_cast<uint64_t>(n_features - i));
+                    std::swap(col_pool[i], col_pool[j]);
+                }
+            }
+
+            // Exact 2nd-order softmax gradient & diagonal Hessian: h = 2 * p * (1 - p)
+            for (int32_t i = 0; i < n_samples; ++i) {
+                float p = probs[static_cast<size_t>(i) * n_classes + k];
+                float g = p - ((y_cls[i] == k) ? 1.0f : 0.0f);
+                float h = std::max(2.0f * p * (1.0f - p), 1e-6f);
+                if (sample_weight != nullptr) {
+                    float w = sample_weight[i];
+                    g *= w;
+                    h *= w;
+                }
+                grad[i] = g;
+                hess[i] = h;
+            }
+
+            TreeBuilder tb;
+            tb.X_q = X_q;
+            tb.n_samples = n_samples;
+            tb.n_features = n_features;
+            tb.grad = grad.data();
+            tb.hess = hess.data();
+            tb.bin_edges = bin_edges;
+            tb.bin_offsets = bin_offsets;
+            tb.feat_indices = col_pool.data();
+            tb.n_cand_feats = n_col;
+            tb.max_depth = max_depth;
+            tb.min_child_weight = min_child_weight;
+            tb.reg_lambda = reg_lambda;
+            tb.reg_alpha = reg_alpha;
+            tb.gamma = gamma;
+            tb.out_feature = out_feature + cursor;
+            tb.out_threshold = out_threshold + cursor;
+            tb.out_left = out_left + cursor;
+            tb.out_right = out_right + cursor;
+            tb.out_value = out_value + cursor;
+            tb.out_default_left = out_default_left + cursor;
+            tb.out_gain = out_gain + cursor;
+            tb.train_leaf_out = leaf_buf.data();
+
+            tb.init_hist_layout();
+            tb.idx.assign(row_pool.begin(), row_pool.begin() + n_sub);
+
+            double G_root = 0.0, H_root = 0.0;
+            for (int32_t i = 0; i < n_sub; ++i) {
+                G_root += static_cast<double>(grad[tb.idx[i]]);
+                H_root += static_cast<double>(hess[tb.idx[i]]);
+            }
+            tb.build_node(0, n_sub, 0, nullptr, G_root, H_root);
+            int32_t n_nodes = tb.n_nodes;
+
+            if (n_sub < n_samples) {
+                for (int32_t i = 0; i < n_samples; ++i) {
+                    if (!in_bag[i]) {
+                        float v = 0.0f;
+                        predict_single_row_add(
+                            X + static_cast<size_t>(i) * n_features,
+                            out_feature + cursor,
+                            out_threshold + cursor,
+                            out_left + cursor,
+                            out_right + cursor,
+                            out_value + cursor,
+                            out_default_left + cursor,
+                            n_nodes,
+                            1.0f,
+                            v
+                        );
+                        leaf_buf[i] = v;
+                    }
+                }
+            }
+
+            for (int32_t i = 0; i < n_samples; ++i) {
+                logits[static_cast<size_t>(i) * n_classes + k] += lr * leaf_buf[i];
+            }
+
+            cursor += n_nodes;
+            ++tree_idx;
+            out_offsets[tree_idx] = cursor;
+        }
+    }
+    return tree_idx;
+}
+
+DXGB_API void predict_multiclass_cpp(
+    const float* X,
+    int32_t n_samples,
+    int32_t n_features,
+    int32_t n_classes,
+    const int32_t* offsets,
+    int32_t n_trees,
+    const int32_t* feature,
+    const float* threshold,
+    const int32_t* left,
+    const int32_t* right,
+    const float* value,
+    const uint8_t* default_left,
+    float lr,
+    float* out_proba  // [n_samples * n_classes]
+) {
+    auto work = [&](int32_t rs, int32_t re) {
+        std::vector<float> row_logits(n_classes);
+        for (int32_t i = rs; i < re; ++i) {
+            const float* x_row = X + static_cast<size_t>(i) * n_features;
+            std::fill(row_logits.begin(), row_logits.end(), 0.0f);
+            for (int32_t t = 0; t < n_trees; ++t) {
+                int32_t k = t % n_classes;
+                int32_t s = offsets[t];
+                int32_t n_nodes = offsets[t + 1] - s;
+                predict_single_row_add(
+                    x_row,
+                    feature + s,
+                    threshold + s,
+                    left + s,
+                    right + s,
+                    value + s,
+                    default_left + s,
+                    n_nodes,
+                    lr,
+                    row_logits[k]
+                );
+            }
+            float max_z = row_logits[0];
+            for (int32_t k = 1; k < n_classes; ++k) {
+                if (row_logits[k] > max_z) max_z = row_logits[k];
+            }
+            float sum_e = 0.0f;
+            float* dst = out_proba + static_cast<size_t>(i) * n_classes;
+            for (int32_t k = 0; k < n_classes; ++k) {
+                float e = std::exp(std::max(-30.0f, row_logits[k] - max_z));
+                dst[k] = e;
+                sum_e += e;
+            }
+            float inv_s = 1.0f / std::max(sum_e, 1e-12f);
+            for (int32_t k = 0; k < n_classes; ++k) dst[k] *= inv_s;
         }
     };
     ThreadPool& pool = global_pool();
