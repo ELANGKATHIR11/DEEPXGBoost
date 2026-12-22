@@ -1,8 +1,8 @@
-# DEEPXGBoost (`v0.1.0`)
+# DEEPXGBoost (`v0.1.1`)
 
 An ultra-fast, lightweight **C++17 multi-core** (plus optional **CUDA** kernel) histogram gradient boosting library with an **auto-gated Residual SiLU MLP** — zero `xgboost` or `scikit-learn` runtime dependency.
 
-## Highlights (`v0.1.0`)
+## Highlights (`v0.1.1`)
 - **Full C++17 Multi-Core Engine (`_core.cpp`)**: Persistent `ThreadPool`, parallel quantile sketching (`compute_bin_edges_cpp`), parallel quantization, histogram subtraction, parallel row partitioning, and cache-blocked batch inference (`predict_ensemble_cpp`).
 - **GOSS Sampling**: Opt-in Gradient-Based One-Side Sampling (`use_goss=True`) using `O(N)` `std::nth_element` for massive datasets (100k–10M+ rows).
 - **Auto-Gated Residual Neural Network**: Built-in C++ 2-layer SiLU MLP with AdamW, cosine LR decay, and Log-Cosh gradients (`use_nn="auto"`). Automatically validated on a holdout slice so it never degrades outlier-heavy data.
