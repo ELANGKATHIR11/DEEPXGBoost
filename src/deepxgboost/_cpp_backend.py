@@ -9,8 +9,23 @@ from pathlib import Path
 import numpy as np
 
 _PKG_DIR = Path(__file__).resolve().parent
-_EXT = ".dll" if sys.platform == "win32" else (".dylib" if sys.platform == "darwin" else ".so")
-_LIB_PATH = _PKG_DIR / f"_core{_EXT}"
+
+
+def _find_core_lib() -> Path | None:
+    """Locate compiled C++17 _core shared library (.dll/.so/.dylib or setuptools .pyd/.so)."""
+    ext = ".dll" if sys.platform == "win32" else (".dylib" if sys.platform == "darwin" else ".so")
+    direct = _PKG_DIR / f"_core{ext}"
+    if direct.exists():
+        return direct
+    patterns = ("_core*.pyd", "_core*.dll") if sys.platform == "win32" else ("_core*.so", "_core*.dylib")
+    for pat in patterns:
+        for cand in sorted(_PKG_DIR.glob(pat)):
+            if "_cuda" not in cand.name:
+                return cand
+    return None
+
+
+_LIB_PATH = _find_core_lib()
 
 _C_VOID_P = ctypes.c_void_p
 _C_I32 = ctypes.c_int32
@@ -21,7 +36,7 @@ _C_F64 = ctypes.c_double
 _LIB: ctypes.CDLL | None = None
 HAS_CPP: bool = False
 
-if _LIB_PATH.exists():
+if _LIB_PATH is not None and _LIB_PATH.exists():
     try:
         _lib = ctypes.CDLL(str(_LIB_PATH))
         _lib.compute_bin_edges_cpp.argtypes = [
