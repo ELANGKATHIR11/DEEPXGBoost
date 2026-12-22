@@ -10,38 +10,28 @@ permissions:
   contents: read
 
 jobs:
-  build_wheels:
-    name: Build wheel on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Build wheels with cibuildwheel
-        uses: pypa/cibuildwheel@v2.22.0
-        env:
-          CIBW_BUILD: "cp311-* cp312-*"
-          CIBW_BEFORE_BUILD: "python -m pip install ziglang && python scripts/build_cpp.py"
-          CIBW_TEST_REQUIRES: "pytest numpy scipy"
-          CIBW_TEST_COMMAND: "pytest {project}/tests/test_deepxgboost.py -v"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: cibw-wheels-${{ matrix.os }}
-          path: ./wheelhouse/*.whl
-
-  publish:
-    needs: build_wheels
+  build-and-publish:
     runs-on: ubuntu-latest
     environment: pypi
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          pattern: cibw-wheels-*
-          path: dist
-          merge-multiple: true
+          python-version: "3.12"
+
+      - name: Install build and test tools
+        run: python -m pip install --upgrade pip build pytest numpy scipy && python -m pip install -e .
+
+      - name: Build C++17 core and run unit tests
+        run: |
+          python scripts/build_cpp.py
+          python -m pytest tests/test_deepxgboost.py -v
+          rm -f src/deepxgboost/_core.so
+
+      - name: Build wheel and sdist
+        run: python -m build
 
       - name: Publish to PyPI via Trusted Publishing
         uses: pypa/gh-action-pypi-publish@release/v1
