@@ -30,6 +30,67 @@ struct CudaHistCtx {
     int32_t total_bins = 0;
 };
 
+__global__ void build_hist_kernel_shared(
+    const uint8_t* __restrict__ X_q,
+    const int32_t* __restrict__ row_idx,
+    const float* __restrict__ grad,
+    const float* __restrict__ hess,
+    const int32_t* __restrict__ hist_offsets,
+    int32_t n_sub,
+    int32_t n_features,
+    int32_t total_bins,
+    double* __restrict__ out_G,
+    double* __restrict__ out_H,
+    double* __restrict__ out_G_nan,
+    double* __restrict__ out_H_nan
+) {
+    extern __shared__ double smem[];
+    double* s_G = smem;
+    double* s_H = s_G + total_bins;
+    double* s_G_nan = s_H + total_bins;
+    double* s_H_nan = s_G_nan + n_features;
+
+    for (int32_t i = threadIdx.x; i < total_bins; i += blockDim.x) {
+        s_G[i] = 0.0;
+        s_H[i] = 0.0;
+    }
+    for (int32_t f = threadIdx.x; f < n_features; f += blockDim.x) {
+        s_G_nan[f] = 0.0;
+        s_H_nan[f] = 0.0;
+    }
+    __syncthreads();
+
+    int32_t stride = gridDim.x * blockDim.x;
+    for (int32_t p = blockIdx.x * blockDim.x + threadIdx.x; p < n_sub; p += stride) {
+        int32_t row = row_idx[p];
+        double g = static_cast<double>(grad[row]);
+        double h = static_cast<double>(hess[row]);
+        const uint8_t* x_row = X_q + static_cast<size_t>(row) * n_features;
+        for (int32_t f = 0; f < n_features; ++f) {
+            int32_t off = hist_offsets[f];
+            if (hist_offsets[f + 1] == off) continue;
+            uint8_t b = x_row[f];
+            if (b == NAN_BIN) {
+                atomicAdd(&s_G_nan[f], g);
+                atomicAdd(&s_H_nan[f], h);
+            } else {
+                atomicAdd(&s_G[off + b], g);
+                atomicAdd(&s_H[off + b], h);
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int32_t i = threadIdx.x; i < total_bins; i += blockDim.x) {
+        if (s_G[i] != 0.0) atomicAdd(&out_G[i], s_G[i]);
+        if (s_H[i] != 0.0) atomicAdd(&out_H[i], s_H[i]);
+    }
+    for (int32_t f = threadIdx.x; f < n_features; f += blockDim.x) {
+        if (s_G_nan[f] != 0.0) atomicAdd(&out_G_nan[f], s_G_nan[f]);
+        if (s_H_nan[f] != 0.0) atomicAdd(&out_H_nan[f], s_H_nan[f]);
+    }
+}
+
 __global__ void build_hist_kernel(
     const uint8_t* __restrict__ X_q,
     const int32_t* __restrict__ row_idx,
@@ -126,11 +187,21 @@ DXGB_CUDA_API int32_t cuda_build_hist(
     cudaMemset(ctx->d_H_nan, 0, static_cast<size_t>(ctx->n_features) * sizeof(double));
 
     constexpr int32_t BLOCK = 256;
-    int32_t grid = (n_sub + BLOCK - 1) / BLOCK;
-    build_hist_kernel<<<grid, BLOCK>>>(
-        ctx->d_X_q, ctx->d_row_idx, ctx->d_grad, ctx->d_hess, ctx->d_hist_offsets,
-        n_sub, ctx->n_features, ctx->d_G, ctx->d_H, ctx->d_G_nan, ctx->d_H_nan
-    );
+    size_t shmem_bytes = static_cast<size_t>(2 * ctx->total_bins + 2 * ctx->n_features) * sizeof(double);
+    if (shmem_bytes <= 40960) {
+        int32_t grid = (n_sub + BLOCK - 1) / BLOCK;
+        if (grid > 128) grid = 128;
+        build_hist_kernel_shared<<<grid, BLOCK, shmem_bytes>>>(
+            ctx->d_X_q, ctx->d_row_idx, ctx->d_grad, ctx->d_hess, ctx->d_hist_offsets,
+            n_sub, ctx->n_features, ctx->total_bins, ctx->d_G, ctx->d_H, ctx->d_G_nan, ctx->d_H_nan
+        );
+    } else {
+        int32_t grid = (n_sub + BLOCK - 1) / BLOCK;
+        build_hist_kernel<<<grid, BLOCK>>>(
+            ctx->d_X_q, ctx->d_row_idx, ctx->d_grad, ctx->d_hess, ctx->d_hist_offsets,
+            n_sub, ctx->n_features, ctx->d_G, ctx->d_H, ctx->d_G_nan, ctx->d_H_nan
+        );
+    }
     if (cudaDeviceSynchronize() != cudaSuccess) return -2;
 
     cudaMemcpy(h_out_G, ctx->d_G, static_cast<size_t>(ctx->total_bins) * sizeof(double), cudaMemcpyDeviceToHost);
