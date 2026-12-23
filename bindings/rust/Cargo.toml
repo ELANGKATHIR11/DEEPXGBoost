@@ -1,6 +1,6 @@
 [package]
 name = "dboost"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Safe Rust FFI bindings for the D-Boost C++17/CUDA core engine."
