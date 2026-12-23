@@ -20,16 +20,64 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #define DXGB_API extern "C" __declspec(dllexport)
 // Minimal stub so setuptools/MSVC can link _core.*.pyd without Python.h; loaded via ctypes.CDLL
 DXGB_API void* PyInit__core(void) { return nullptr; }
 #else
+#include <dlfcn.h>
 #define DXGB_API extern "C" __attribute__((visibility("default")))
 #endif
 
 namespace {
 
 constexpr uint8_t NAN_BIN = 255;
+
+// Dynamic CUDA histogram runtime loader (zero compile-time CUDA dependency).
+struct CudaRuntime {
+    using FnCount = int32_t (*)();
+    using FnCreate = void* (*)(const uint8_t*, int32_t, int32_t, const int32_t*, int32_t);
+    using FnBuild = int32_t (*)(void*, const int32_t*, int32_t, const float*, const float*, double*, double*, double*, double*);
+    using FnDestroy = void (*)(void*);
+
+    FnCount device_count = nullptr;
+    FnCreate create_ctx = nullptr;
+    FnBuild build_hist = nullptr;
+    FnDestroy destroy_ctx = nullptr;
+    bool ready = false;
+
+    CudaRuntime() {
+#ifdef _WIN32
+        HMODULE h = LoadLibraryA("_core_cuda.dll");
+        if (h) {
+            device_count = reinterpret_cast<FnCount>(GetProcAddress(h, "cuda_device_count"));
+            create_ctx = reinterpret_cast<FnCreate>(GetProcAddress(h, "cuda_create_ctx"));
+            build_hist = reinterpret_cast<FnBuild>(GetProcAddress(h, "cuda_build_hist"));
+            destroy_ctx = reinterpret_cast<FnDestroy>(GetProcAddress(h, "cuda_destroy_ctx"));
+        }
+#else
+        void* h = dlopen("_core_cuda.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!h) h = dlopen("./src/deepxgboost/_core_cuda.so", RTLD_LAZY | RTLD_LOCAL);
+        if (h) {
+            device_count = reinterpret_cast<FnCount>(dlsym(h, "cuda_device_count"));
+            create_ctx = reinterpret_cast<FnCreate>(dlsym(h, "cuda_create_ctx"));
+            build_hist = reinterpret_cast<FnBuild>(dlsym(h, "cuda_build_hist"));
+            destroy_ctx = reinterpret_cast<FnDestroy>(dlsym(h, "cuda_destroy_ctx"));
+        }
+#endif
+        ready = (device_count && create_ctx && build_hist && destroy_ctx && device_count() > 0);
+    }
+
+    bool available() const { return ready; }
+};
+
+CudaRuntime& global_cuda() {
+    static CudaRuntime rt;
+    return rt;
+}
 
 // Lightweight persistent C++17 ThreadPool (zero per-call thread spawn overhead)
 class ThreadPool {
@@ -250,6 +298,7 @@ struct TreeBuilder {
     double gamma;
     const int32_t* monotone_constraints = nullptr;  // nullable; size n_features (-1, 0, +1)
     int32_t split_mode = 0;  // 0 = exact histogram, 1 = ACOB pilot-accelerated large nodes
+    void* cuda_ctx = nullptr;  // optional CudaHistCtx* from _core_cuda.so/.dll
 
     std::vector<int32_t> hist_offsets;
     int32_t total_bins = 0;
@@ -285,6 +334,13 @@ struct TreeBuilder {
         hb.H_nan.assign(n_cand_feats, 0.0);
 
         int32_t count = end - start;
+        if (cuda_ctx != nullptr && count >= 16384 && n_cand_feats == n_features) {
+            if (global_cuda().build_hist(
+                    cuda_ctx, idx.data() + start, count, grad, hess,
+                    hb.G.data(), hb.H.data(), hb.G_nan.data(), hb.H_nan.data()) == 0) {
+                return;
+            }
+        }
         ThreadPool& pool = global_pool();
         int32_t n_thr = pool.num_threads();
 
@@ -994,6 +1050,19 @@ DXGB_API int32_t fit_ensemble_cpp(
     int32_t cursor = 0;
     int32_t n_trees_built = 0;
 
+    // Optional GPU histogram context (uploaded once per fit() when _core_cuda.so/.dll is loaded)
+    void* cuda_ctx = nullptr;
+    if (n_samples >= 16384 && global_cuda().available()) {
+        std::vector<int32_t> full_hist_offsets(n_features + 1, 0);
+        for (int32_t f = 0; f < n_features; ++f) {
+            int32_t n_e = bin_offsets[f + 1] - bin_offsets[f];
+            full_hist_offsets[f + 1] = full_hist_offsets[f] + ((n_e > 0) ? (n_e + 1) : 0);
+        }
+        cuda_ctx = global_cuda().create_ctx(
+            X_q, n_samples, n_features, full_hist_offsets.data(), full_hist_offsets[n_features]
+        );
+    }
+
     for (int32_t t = 0; t < n_estimators; ++t) {
         compute_grad_hess(obj_type, alpha, logcosh_gamma, y, preds, sample_weight, n_samples, grad.data(), hess.data());
 
@@ -1060,6 +1129,7 @@ DXGB_API int32_t fit_ensemble_cpp(
         tb.reg_alpha = reg_alpha;
         tb.gamma = gamma;
         tb.monotone_constraints = monotone_constraints;
+        tb.cuda_ctx = cuda_ctx;
         tb.out_feature = out_feature + cursor;
         tb.out_threshold = out_threshold + cursor;
         tb.out_left = out_left + cursor;
@@ -1148,6 +1218,9 @@ DXGB_API int32_t fit_ensemble_cpp(
         }
     }
 
+    if (cuda_ctx != nullptr) {
+        global_cuda().destroy_ctx(cuda_ctx);
+    }
     if (out_n_evals != nullptr) *out_n_evals = n_evals;
     if (out_best_iter != nullptr) *out_best_iter = best_iter;
     return n_trees_built;
