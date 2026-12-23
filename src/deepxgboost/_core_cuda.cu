@@ -5,7 +5,7 @@
 //   nvcc -O3 -arch=sm_75 -shared src/deepxgboost/_core_cuda.cu -o src/deepxgboost/_core_cuda.dll
 
 #include <cstdint>
-#ifndef __INTELLISENSE__
+#ifdef __CUDACC__
 #include <cuda_runtime.h>
 #else
 // IDE IntelliSense stubs only (never seen by nvcc).
@@ -249,7 +249,7 @@ DXGB_CUDA_API int32_t cuda_build_hist(
 
     constexpr int32_t BLOCK = 256;
     size_t shmem_bytes = static_cast<size_t>(2 * ctx->total_bins + 2 * ctx->n_features) * sizeof(double);
-#ifndef __INTELLISENSE__
+#ifdef __CUDACC__
     if (shmem_bytes <= 40960) {
         int32_t grid = (n_sub + BLOCK - 1) / BLOCK;
         if (grid > 128) grid = 128;
@@ -410,7 +410,7 @@ DXGB_CUDA_API int32_t cuda_find_split_and_partition(
 ) {
     if (handle == nullptr || count < 2) return -1;
     auto* ctx = static_cast<CudaHistCtx*>(handle);
-#ifndef __INTELLISENSE__
+#ifdef __CUDACC__
     int32_t f_block = 64;
     int32_t f_grid = (ctx->n_features + f_block - 1) / f_block;
     find_best_split_kernel<<<f_grid, f_block>>>(
@@ -444,7 +444,7 @@ DXGB_CUDA_API int32_t cuda_find_split_and_partition(
     if (best_f < 0) return 0;
 
     cudaMemset(ctx->d_part_cnt, 0, 2 * sizeof(int32_t));
-#ifndef __INTELLISENSE__
+#ifdef __CUDACC__
     constexpr int32_t PBLOCK = 256;
     int32_t pgrid = (count + PBLOCK - 1) / PBLOCK;
     partition_node_kernel<<<pgrid, PBLOCK>>>(
