@@ -10,12 +10,14 @@
 #else
 // IDE IntelliSense stubs only (never seen by nvcc).
 #define __global__
+#define __device__
 #define __shared__
 #define __restrict__
 struct dim3 { int x, y, z; };
 extern dim3 blockIdx, blockDim, threadIdx, gridDim;
 inline void __syncthreads() {}
 inline double atomicAdd(double* addr, double val) { return *addr += val; }
+inline int32_t atomicAdd(int32_t* addr, int32_t val) { int32_t old = *addr; *addr += val; return old; }
 enum cudaError_t { cudaSuccess = 0 };
 enum cudaMemcpyKind { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2 };
 inline cudaError_t cudaGetDeviceCount(int*) { return cudaSuccess; }
@@ -37,6 +39,7 @@ constexpr uint8_t NAN_BIN = 255;
 struct CudaHistCtx {
     uint8_t* d_X_q = nullptr;
     int32_t* d_row_idx = nullptr;
+    int32_t* d_row_idx_tmp = nullptr;
     float* d_grad = nullptr;
     float* d_hess = nullptr;
     int32_t* d_hist_offsets = nullptr;
@@ -44,6 +47,10 @@ struct CudaHistCtx {
     double* d_H = nullptr;
     double* d_G_nan = nullptr;
     double* d_H_nan = nullptr;
+    double* d_feat_gain = nullptr;
+    int32_t* d_feat_bin = nullptr;
+    uint8_t* d_feat_dl = nullptr;
+    int32_t* d_part_cnt = nullptr;  // [2]: left_cnt, right_cnt
     int32_t n_samples = 0;
     int32_t n_features = 0;
     int32_t total_bins = 0;
@@ -166,15 +173,21 @@ DXGB_CUDA_API void* cuda_create_ctx(
     size_t x_bytes = static_cast<size_t>(n_samples) * n_features * sizeof(uint8_t);
     if (cudaMalloc(&ctx->d_X_q, x_bytes) != cudaSuccess ||
         cudaMalloc(&ctx->d_row_idx, static_cast<size_t>(n_samples) * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&ctx->d_row_idx_tmp, static_cast<size_t>(n_samples) * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&ctx->d_grad, static_cast<size_t>(n_samples) * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&ctx->d_hess, static_cast<size_t>(n_samples) * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&ctx->d_hist_offsets, static_cast<size_t>(n_features + 1) * sizeof(int32_t)) != cudaSuccess ||
         cudaMalloc(&ctx->d_G, static_cast<size_t>(total_bins) * sizeof(double)) != cudaSuccess ||
         cudaMalloc(&ctx->d_H, static_cast<size_t>(total_bins) * sizeof(double)) != cudaSuccess ||
         cudaMalloc(&ctx->d_G_nan, static_cast<size_t>(n_features) * sizeof(double)) != cudaSuccess ||
-        cudaMalloc(&ctx->d_H_nan, static_cast<size_t>(n_features) * sizeof(double)) != cudaSuccess) {
+        cudaMalloc(&ctx->d_H_nan, static_cast<size_t>(n_features) * sizeof(double)) != cudaSuccess ||
+        cudaMalloc(&ctx->d_feat_gain, static_cast<size_t>(n_features) * sizeof(double)) != cudaSuccess ||
+        cudaMalloc(&ctx->d_feat_bin, static_cast<size_t>(n_features) * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&ctx->d_feat_dl, static_cast<size_t>(n_features) * sizeof(uint8_t)) != cudaSuccess ||
+        cudaMalloc(&ctx->d_part_cnt, 2 * sizeof(int32_t)) != cudaSuccess) {
         cudaFree(ctx->d_X_q);
         cudaFree(ctx->d_row_idx);
+        cudaFree(ctx->d_row_idx_tmp);
         cudaFree(ctx->d_grad);
         cudaFree(ctx->d_hess);
         cudaFree(ctx->d_hist_offsets);
@@ -182,6 +195,10 @@ DXGB_CUDA_API void* cuda_create_ctx(
         cudaFree(ctx->d_H);
         cudaFree(ctx->d_G_nan);
         cudaFree(ctx->d_H_nan);
+        cudaFree(ctx->d_feat_gain);
+        cudaFree(ctx->d_feat_bin);
+        cudaFree(ctx->d_feat_dl);
+        cudaFree(ctx->d_part_cnt);
         delete ctx;
         return nullptr;
     }
@@ -265,6 +282,7 @@ DXGB_CUDA_API void cuda_destroy_ctx(void* handle) {
     auto* ctx = static_cast<CudaHistCtx*>(handle);
     cudaFree(ctx->d_X_q);
     cudaFree(ctx->d_row_idx);
+    cudaFree(ctx->d_row_idx_tmp);
     cudaFree(ctx->d_grad);
     cudaFree(ctx->d_hess);
     cudaFree(ctx->d_hist_offsets);
@@ -272,5 +290,175 @@ DXGB_CUDA_API void cuda_destroy_ctx(void* handle) {
     cudaFree(ctx->d_H);
     cudaFree(ctx->d_G_nan);
     cudaFree(ctx->d_H_nan);
+    cudaFree(ctx->d_feat_gain);
+    cudaFree(ctx->d_feat_bin);
+    cudaFree(ctx->d_feat_dl);
+    cudaFree(ctx->d_part_cnt);
     delete ctx;
+}
+
+// ============================================================================
+// GPU-Side Split Search + GPU-Side Node Partitioning (Zero CPU Round-Trips)
+// ============================================================================
+__device__ inline double d_calc_score(double G, double H, double reg_lambda, double reg_alpha) {
+    double a = (G >= 0.0) ? G : -G;
+    if (a <= reg_alpha) return 0.0;
+    double sg = a - reg_alpha;
+    return (sg * sg) / (H + reg_lambda);
+}
+
+__global__ void find_best_split_kernel(
+    const double* __restrict__ G,
+    const double* __restrict__ H,
+    const double* __restrict__ G_nan,
+    const double* __restrict__ H_nan,
+    const int32_t* __restrict__ hist_offsets,
+    int32_t n_features,
+    double G_tot,
+    double H_tot,
+    double min_child_weight,
+    double reg_lambda,
+    double reg_alpha,
+    double gamma,
+    double* __restrict__ out_gain,
+    int32_t* __restrict__ out_bin,
+    uint8_t* __restrict__ out_dl
+) {
+    int32_t f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= n_features) return;
+
+    int32_t off = hist_offsets[f];
+    int32_t n_bins = hist_offsets[f + 1] - off;
+    double best_gain = gamma;
+    int32_t best_bin = -1;
+    uint8_t best_dl = 1;
+
+    if (n_bins >= 2) {
+        double base_s = d_calc_score(G_tot, H_tot, reg_lambda, reg_alpha);
+        double gn = G_nan[f], hn = H_nan[f];
+        bool has_nan = hn > 0.0;
+        double GL = 0.0, HL = 0.0;
+        for (int32_t b = 0; b < n_bins - 1; ++b) {
+            GL += G[off + b];
+            HL += H[off + b];
+            double hr_r = H_tot - HL;
+            if (HL >= min_child_weight && hr_r >= min_child_weight) {
+                double gr_r = G_tot - GL;
+                double gain_r = 0.5 * (d_calc_score(GL, HL, reg_lambda, reg_alpha) +
+                                       d_calc_score(gr_r, hr_r, reg_lambda, reg_alpha) - base_s);
+                if (gain_r > best_gain) {
+                    best_gain = gain_r; best_bin = b; best_dl = 0;
+                }
+            }
+            if (has_nan) {
+                double hl_l = HL + hn, hr_l = H_tot - hl_l;
+                if (hl_l >= min_child_weight && hr_l >= min_child_weight) {
+                    double gl_l = GL + gn, gr_l = G_tot - gl_l;
+                    double gain_l = 0.5 * (d_calc_score(gl_l, hl_l, reg_lambda, reg_alpha) +
+                                           d_calc_score(gr_l, hr_l, reg_lambda, reg_alpha) - base_s);
+                    if (gain_l > best_gain) {
+                        best_gain = gain_l; best_bin = b; best_dl = 1;
+                    }
+                }
+            }
+        }
+    }
+    out_gain[f] = best_gain;
+    out_bin[f] = best_bin;
+    out_dl[f] = best_dl;
+}
+
+__global__ void partition_node_kernel(
+    const uint8_t* __restrict__ X_q,
+    const int32_t* __restrict__ row_idx_in,
+    int32_t count,
+    int32_t n_features,
+    int32_t best_feat,
+    int32_t best_bin,
+    uint8_t best_dl,
+    int32_t* __restrict__ row_idx_out,
+    int32_t* __restrict__ part_cnt
+) {
+    int32_t p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= count) return;
+    int32_t row = row_idx_in[p];
+    uint8_t b = X_q[static_cast<size_t>(row) * n_features + best_feat];
+    bool go_left = (b == NAN_BIN) ? (best_dl != 0) : (static_cast<int32_t>(b) <= best_bin);
+    if (go_left) {
+        int32_t pos = atomicAdd(&part_cnt[0], 1);
+        row_idx_out[pos] = row;
+    } else {
+        int32_t pos = atomicAdd(&part_cnt[1], 1);
+        row_idx_out[count - 1 - pos] = row;
+    }
+}
+
+DXGB_CUDA_API int32_t cuda_find_split_and_partition(
+    void* handle,
+    int32_t count,
+    double G_tot,
+    double H_tot,
+    double min_child_weight,
+    double reg_lambda,
+    double reg_alpha,
+    double gamma,
+    int32_t* out_best_feat,
+    int32_t* out_best_bin,
+    uint8_t* out_best_dl,
+    double* out_best_gain,
+    int32_t* out_left_cnt
+) {
+    if (handle == nullptr || count < 2) return -1;
+    auto* ctx = static_cast<CudaHistCtx*>(handle);
+#ifndef __INTELLISENSE__
+    int32_t f_block = 64;
+    int32_t f_grid = (ctx->n_features + f_block - 1) / f_block;
+    find_best_split_kernel<<<f_grid, f_block>>>(
+        ctx->d_G, ctx->d_H, ctx->d_G_nan, ctx->d_H_nan, ctx->d_hist_offsets,
+        ctx->n_features, G_tot, H_tot, min_child_weight, reg_lambda, reg_alpha, gamma,
+        ctx->d_feat_gain, ctx->d_feat_bin, ctx->d_feat_dl
+    );
+    if (cudaDeviceSynchronize() != cudaSuccess) return -2;
+#endif
+    double h_gain[1024];
+    int32_t h_bin[1024];
+    uint8_t h_dl[1024];
+    int32_t nf = (ctx->n_features < 1024) ? ctx->n_features : 1024;
+    cudaMemcpy(h_gain, ctx->d_feat_gain, static_cast<size_t>(nf) * sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_bin, ctx->d_feat_bin, static_cast<size_t>(nf) * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_dl, ctx->d_feat_dl, static_cast<size_t>(nf) * sizeof(uint8_t), cudaMemcpyDeviceToHost);
+
+    double best_g = gamma;
+    int32_t best_f = -1, best_b = -1;
+    uint8_t best_d = 1;
+    for (int32_t f = 0; f < nf; ++f) {
+        if (h_bin[f] >= 0 && h_gain[f] > best_g) {
+            best_g = h_gain[f]; best_f = f; best_b = h_bin[f]; best_d = h_dl[f];
+        }
+    }
+    *out_best_feat = best_f;
+    *out_best_bin = best_b;
+    *out_best_dl = best_d;
+    *out_best_gain = best_g;
+    *out_left_cnt = 0;
+    if (best_f < 0) return 0;
+
+    cudaMemset(ctx->d_part_cnt, 0, 2 * sizeof(int32_t));
+#ifndef __INTELLISENSE__
+    constexpr int32_t PBLOCK = 256;
+    int32_t pgrid = (count + PBLOCK - 1) / PBLOCK;
+    partition_node_kernel<<<pgrid, PBLOCK>>>(
+        ctx->d_X_q, ctx->d_row_idx, count, ctx->n_features,
+        best_f, best_b, best_d, ctx->d_row_idx_tmp, ctx->d_part_cnt
+    );
+    if (cudaDeviceSynchronize() != cudaSuccess) return -3;
+#endif
+    int32_t h_cnt[2] = {0, 0};
+    cudaMemcpy(h_cnt, ctx->d_part_cnt, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    *out_left_cnt = h_cnt[0];
+    // Swap device row_idx buffers for next depth
+    int32_t* tmp = ctx->d_row_idx;
+    ctx->d_row_idx = ctx->d_row_idx_tmp;
+    ctx->d_row_idx_tmp = tmp;
+    return 0;
 }
