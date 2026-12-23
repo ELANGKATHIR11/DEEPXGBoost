@@ -283,6 +283,7 @@ struct HistBuffer {
 
 struct TreeBuilder {
     const uint8_t* X_q;
+    const uint8_t* X_q_T = nullptr;  // optional feature-major [n_features, n_samples]
     int32_t n_samples;
     int32_t n_features;
     const float* grad;
@@ -344,34 +345,88 @@ struct TreeBuilder {
         ThreadPool& pool = global_pool();
         int32_t n_thr = pool.num_threads();
 
+        // Phase 1 fast path A: Feature-major parallel-over-features (zero thread-local merge!)
+        if (X_q_T != nullptr && n_thr > 1 && n_cand_feats >= 8 && count >= 512) {
+            pool.parallel_for(n_cand_feats, [&](int32_t cf) {
+                int32_t off = hist_offsets[cf];
+                if (hist_offsets[cf + 1] == off) return;
+                const uint8_t* col = X_q_T + static_cast<size_t>(feat_indices[cf]) * n_samples;
+                double* g_dst = hb.G.data() + off;
+                double* h_dst = hb.H.data() + off;
+                double gn = 0.0, hn = 0.0;
+                for (int32_t p = start; p < end; ++p) {
+                    int32_t row = idx[p];
+                    double g = static_cast<double>(grad[row]);
+                    double h = static_cast<double>(hess[row]);
+                    uint8_t b = col[row];
+                    if (b == NAN_BIN) {
+                        gn += g;
+                        hn += h;
+                    } else {
+                        g_dst[b] += g;
+                        h_dst[b] += h;
+                    }
+                }
+                hb.G_nan[cf] = gn;
+                hb.H_nan[cf] = hn;
+            });
+            return;
+        }
+
+        // Phase 1 fast path B: Row-chunked parallel with compact float32 thread-local histograms
         if (n_thr > 1 && count >= 4096) {
             int32_t n_chunks = std::min(n_thr, (count + 2047) / 2048);
-            std::vector<HistBuffer> locals(n_chunks);
+            std::vector<std::vector<float>> lG(n_chunks), lH(n_chunks), lGn(n_chunks), lHn(n_chunks);
             int32_t chunk_sz = (count + n_chunks - 1) / n_chunks;
 
             pool.parallel_for(n_chunks, [&](int32_t c) {
                 int32_t cs = start + c * chunk_sz;
                 int32_t ce = std::min(end, cs + chunk_sz);
-                HistBuffer& lhb = locals[c];
-                lhb.G.assign(total_bins, 0.0);
-                lhb.H.assign(total_bins, 0.0);
-                lhb.G_nan.assign(n_cand_feats, 0.0);
-                lhb.H_nan.assign(n_cand_feats, 0.0);
-                for (int32_t p = cs; p < ce; ++p) {
-                    int32_t row = idx[p];
-                    double g = static_cast<double>(grad[row]);
-                    double h = static_cast<double>(hess[row]);
-                    const uint8_t* x_row = X_q + static_cast<size_t>(row) * n_features;
+                lG[c].assign(total_bins, 0.0f);
+                lH[c].assign(total_bins, 0.0f);
+                lGn[c].assign(n_cand_feats, 0.0f);
+                lHn[c].assign(n_cand_feats, 0.0f);
+                float* g_loc = lG[c].data();
+                float* h_loc = lH[c].data();
+                if (X_q_T != nullptr) {
                     for (int32_t cf = 0; cf < n_cand_feats; ++cf) {
                         int32_t off = hist_offsets[cf];
                         if (hist_offsets[cf + 1] == off) continue;
-                        uint8_t b = x_row[feat_indices[cf]];
-                        if (b == NAN_BIN) {
-                            lhb.G_nan[cf] += g;
-                            lhb.H_nan[cf] += h;
-                        } else {
-                            lhb.G[off + b] += g;
-                            lhb.H[off + b] += h;
+                        const uint8_t* col = X_q_T + static_cast<size_t>(feat_indices[cf]) * n_samples;
+                        float* gd = g_loc + off;
+                        float* hd = h_loc + off;
+                        float gn = 0.0f, hn = 0.0f;
+                        for (int32_t p = cs; p < ce; ++p) {
+                            int32_t row = idx[p];
+                            uint8_t b = col[row];
+                            if (b == NAN_BIN) {
+                                gn += grad[row];
+                                hn += hess[row];
+                            } else {
+                                gd[b] += grad[row];
+                                hd[b] += hess[row];
+                            }
+                        }
+                        lGn[c][cf] = gn;
+                        lHn[c][cf] = hn;
+                    }
+                } else {
+                    for (int32_t p = cs; p < ce; ++p) {
+                        int32_t row = idx[p];
+                        float g = grad[row];
+                        float h = hess[row];
+                        const uint8_t* x_row = X_q + static_cast<size_t>(row) * n_features;
+                        for (int32_t cf = 0; cf < n_cand_feats; ++cf) {
+                            int32_t off = hist_offsets[cf];
+                            if (hist_offsets[cf + 1] == off) continue;
+                            uint8_t b = x_row[feat_indices[cf]];
+                            if (b == NAN_BIN) {
+                                lGn[c][cf] += g;
+                                lHn[c][cf] += h;
+                            } else {
+                                g_loc[off + b] += g;
+                                h_loc[off + b] += h;
+                            }
                         }
                     }
                 }
@@ -379,12 +434,12 @@ struct TreeBuilder {
 
             for (int32_t c = 0; c < n_chunks; ++c) {
                 for (int32_t i = 0; i < total_bins; ++i) {
-                    hb.G[i] += locals[c].G[i];
-                    hb.H[i] += locals[c].H[i];
+                    hb.G[i] += static_cast<double>(lG[c][i]);
+                    hb.H[i] += static_cast<double>(lH[c][i]);
                 }
                 for (int32_t cf = 0; cf < n_cand_feats; ++cf) {
-                    hb.G_nan[cf] += locals[c].G_nan[cf];
-                    hb.H_nan[cf] += locals[c].H_nan[cf];
+                    hb.G_nan[cf] += static_cast<double>(lGn[c][cf]);
+                    hb.H_nan[cf] += static_cast<double>(lHn[c][cf]);
                 }
             }
             return;
@@ -1050,6 +1105,27 @@ DXGB_API int32_t fit_ensemble_cpp(
     int32_t cursor = 0;
     int32_t n_trees_built = 0;
 
+    // Phase 1: Build feature-major transpose X_q_T [n_features, n_samples] once per fit()
+    std::vector<uint8_t> X_q_T(static_cast<size_t>(n_features) * n_samples);
+    {
+        ThreadPool& pool = global_pool();
+        if (pool.num_threads() > 1 && n_features >= 4 && n_samples >= 2048) {
+            pool.parallel_for(n_features, [&](int32_t f) {
+                uint8_t* dst = X_q_T.data() + static_cast<size_t>(f) * n_samples;
+                for (int32_t i = 0; i < n_samples; ++i) {
+                    dst[i] = X_q[static_cast<size_t>(i) * n_features + f];
+                }
+            });
+        } else {
+            for (int32_t i = 0; i < n_samples; ++i) {
+                const uint8_t* src = X_q + static_cast<size_t>(i) * n_features;
+                for (int32_t f = 0; f < n_features; ++f) {
+                    X_q_T[static_cast<size_t>(f) * n_samples + i] = src[f];
+                }
+            }
+        }
+    }
+
     // Optional GPU histogram context (uploaded once per fit() when _core_cuda.so/.dll is loaded)
     void* cuda_ctx = nullptr;
     if (n_samples >= 16384 && global_cuda().available()) {
@@ -1115,6 +1191,7 @@ DXGB_API int32_t fit_ensemble_cpp(
 
         TreeBuilder tb;
         tb.X_q = X_q;
+        tb.X_q_T = X_q_T.data();
         tb.n_samples = n_samples;
         tb.n_features = n_features;
         tb.grad = grad.data();

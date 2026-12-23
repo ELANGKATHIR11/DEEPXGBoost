@@ -5,7 +5,26 @@
 //   nvcc -O3 -arch=sm_75 -shared src/deepxgboost/_core_cuda.cu -o src/deepxgboost/_core_cuda.dll
 
 #include <cstdint>
+#ifndef __INTELLISENSE__
 #include <cuda_runtime.h>
+#else
+// IDE IntelliSense stubs only (never seen by nvcc).
+#define __global__
+#define __shared__
+#define __restrict__
+struct dim3 { int x, y, z; };
+extern dim3 blockIdx, blockDim, threadIdx, gridDim;
+inline void __syncthreads() {}
+inline double atomicAdd(double* addr, double val) { return *addr += val; }
+enum cudaError_t { cudaSuccess = 0 };
+enum cudaMemcpyKind { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2 };
+inline cudaError_t cudaGetDeviceCount(int*) { return cudaSuccess; }
+template <typename T> inline cudaError_t cudaMalloc(T**, size_t) { return cudaSuccess; }
+inline cudaError_t cudaMemcpy(void*, const void*, size_t, cudaMemcpyKind) { return cudaSuccess; }
+inline cudaError_t cudaMemset(void*, int, size_t) { return cudaSuccess; }
+inline cudaError_t cudaDeviceSynchronize() { return cudaSuccess; }
+inline cudaError_t cudaFree(void*) { return cudaSuccess; }
+#endif
 
 #ifdef _WIN32
 #define DXGB_CUDA_API extern "C" __declspec(dllexport)
@@ -154,6 +173,15 @@ DXGB_CUDA_API void* cuda_create_ctx(
         cudaMalloc(&ctx->d_H, static_cast<size_t>(total_bins) * sizeof(double)) != cudaSuccess ||
         cudaMalloc(&ctx->d_G_nan, static_cast<size_t>(n_features) * sizeof(double)) != cudaSuccess ||
         cudaMalloc(&ctx->d_H_nan, static_cast<size_t>(n_features) * sizeof(double)) != cudaSuccess) {
+        cudaFree(ctx->d_X_q);
+        cudaFree(ctx->d_row_idx);
+        cudaFree(ctx->d_grad);
+        cudaFree(ctx->d_hess);
+        cudaFree(ctx->d_hist_offsets);
+        cudaFree(ctx->d_G);
+        cudaFree(ctx->d_H);
+        cudaFree(ctx->d_G_nan);
+        cudaFree(ctx->d_H_nan);
         delete ctx;
         return nullptr;
     }
@@ -188,6 +216,7 @@ DXGB_CUDA_API int32_t cuda_build_hist(
 
     constexpr int32_t BLOCK = 256;
     size_t shmem_bytes = static_cast<size_t>(2 * ctx->total_bins + 2 * ctx->n_features) * sizeof(double);
+#ifndef __INTELLISENSE__
     if (shmem_bytes <= 40960) {
         int32_t grid = (n_sub + BLOCK - 1) / BLOCK;
         if (grid > 128) grid = 128;
@@ -202,6 +231,10 @@ DXGB_CUDA_API int32_t cuda_build_hist(
             n_sub, ctx->n_features, ctx->d_G, ctx->d_H, ctx->d_G_nan, ctx->d_H_nan
         );
     }
+#else
+    (void)BLOCK;
+    (void)shmem_bytes;
+#endif
     if (cudaDeviceSynchronize() != cudaSuccess) return -2;
 
     cudaMemcpy(h_out_G, ctx->d_G, static_cast<size_t>(ctx->total_bins) * sizeof(double), cudaMemcpyDeviceToHost);
