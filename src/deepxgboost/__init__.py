@@ -1,13 +1,19 @@
 """DEEPXGBoost: Standalone physics-informed 2nd-order gradient boosting (zero xgboost dependency)."""
 
 from .estimator import (
+    DeepXGBoostAdaptive,
     DeepXGBoostClassifier,
+    DeepXGBoostCPUMicro,
+    DeepXGBoostCUDATurbo,
     DeepXGBoostMicroCPU,
     DeepXGBoostRegressor,
     DeepXGBoostTurbo,
 )
 
 # Public D-Boost aliases
+DBoostAdaptive = DeepXGBoostAdaptive
+DBoostCPUMicro = DeepXGBoostCPUMicro
+DBoostCUDATurbo = DeepXGBoostCUDATurbo
 DBoostRegressor = DeepXGBoostRegressor
 DBoostClassifier = DeepXGBoostClassifier
 DBoostTurbo = DeepXGBoostTurbo
@@ -24,10 +30,16 @@ __version__ = "0.1.2"
 __all__ = [
     "BaseObjective",
     "BinaryLogLossObjective",
+    "DBoostAdaptive",
+    "DBoostCPUMicro",
+    "DBoostCUDATurbo",
     "DBoostClassifier",
     "DBoostMicroCPU",
     "DBoostRegressor",
     "DBoostTurbo",
+    "DeepXGBoostAdaptive",
+    "DeepXGBoostCPUMicro",
+    "DeepXGBoostCUDATurbo",
     "DeepXGBoostClassifier",
     "DeepXGBoostMicroCPU",
     "DeepXGBoostRegressor",

@@ -249,6 +249,7 @@ struct TreeBuilder {
     double reg_alpha;
     double gamma;
     const int32_t* monotone_constraints = nullptr;  // nullable; size n_features (-1, 0, +1)
+    int32_t split_mode = 0;  // 0 = exact histogram, 1 = ACOB pilot-accelerated large nodes
 
     std::vector<int32_t> hist_offsets;
     int32_t total_bins = 0;
@@ -353,6 +354,32 @@ struct TreeBuilder {
         }
     }
 
+    void build_hist_pilot(int32_t start, int32_t end, int32_t stride, HistBuffer& hb) const {
+        hb.G.assign(total_bins, 0.0);
+        hb.H.assign(total_bins, 0.0);
+        hb.G_nan.assign(n_cand_feats, 0.0);
+        hb.H_nan.assign(n_cand_feats, 0.0);
+        const double scale = static_cast<double>(stride);
+        for (int32_t p = start; p < end; p += stride) {
+            int32_t row = idx[p];
+            double g = static_cast<double>(grad[row]) * scale;
+            double h = static_cast<double>(hess[row]) * scale;
+            const uint8_t* x_row = X_q + static_cast<size_t>(row) * n_features;
+            for (int32_t cf = 0; cf < n_cand_feats; ++cf) {
+                int32_t off = hist_offsets[cf];
+                if (hist_offsets[cf + 1] == off) continue;
+                uint8_t b = x_row[feat_indices[cf]];
+                if (b == NAN_BIN) {
+                    hb.G_nan[cf] += g;
+                    hb.H_nan[cf] += h;
+                } else {
+                    hb.G[off + b] += g;
+                    hb.H[off + b] += h;
+                }
+            }
+        }
+    }
+
     void subtract_hist(const HistBuffer& parent, const HistBuffer& child, HistBuffer& out) const {
         out.G.resize(total_bins);
         out.H.resize(total_bins);
@@ -403,7 +430,12 @@ struct TreeBuilder {
 
         HistBuffer local_hist;
         if (hists == nullptr) {
-            build_hist(start, end, local_hist);
+            if (split_mode == 1 && count >= 8192) {
+                int32_t stride = std::max(2, count / 4096);
+                build_hist_pilot(start, end, stride, local_hist);
+            } else {
+                build_hist(start, end, local_hist);
+            }
             hists = &local_hist;
         }
 

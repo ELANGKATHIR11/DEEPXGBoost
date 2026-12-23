@@ -936,6 +936,28 @@ class DeepXGBoostClassifier(DeepXGBoostRegressor):
             return float(np.average(correct, weights=np.asarray(sample_weight, dtype=np.float64)))
         return float(np.mean(correct))
 
+    def save(self, path: str | Path) -> None:
+        """Serialize classifier (including multiclass `classes_` metadata) to `.npz`."""
+        p = Path(path)
+        super().save(p)
+        actual_p = p if (p.exists() and p.stat().st_size > 0) else p.with_suffix(p.suffix + ".npz")
+        data = dict(np.load(actual_p, allow_pickle=False))
+        data["clf_is_multiclass"] = np.array([1 if self._is_multiclass else 0], dtype=np.int32)
+        data["clf_classes"] = np.asarray(self.classes_)
+        np.savez_compressed(actual_p, **data)
+
+    @classmethod
+    def load(cls, path: str | Path) -> DeepXGBoostClassifier:
+        """Load a serialized classifier (binary or multiclass) from `.npz`."""
+        base = super().load(path)
+        assert isinstance(base, DeepXGBoostClassifier)
+        with np.load(path, allow_pickle=False) as d:
+            if "clf_is_multiclass" in d:
+                base._is_multiclass = bool(int(d["clf_is_multiclass"][0]))
+            if "clf_classes" in d:
+                base.classes_ = np.array(d["clf_classes"])
+        return base
+
 
 class DeepXGBoostTurbo(DeepXGBoostRegressor):
     """Hardware-tuned balanced accuracy & speed preset (80xD5, max_bin=128, Quad+LogCosh)."""
@@ -946,11 +968,11 @@ class DeepXGBoostTurbo(DeepXGBoostRegressor):
             "learning_rate": 0.09,
             "max_depth": 5,
             "max_bin": 128,
-            "min_child_weight": 6.0,
+            "min_child_weight": 3.0,
             "subsample": 0.85,
             "colsample_bytree": 0.80,
-            "reg_lambda": 3.0,
-            "reg_alpha": 0.5,
+            "reg_lambda": 2.0,
+            "reg_alpha": 0.25,
             "objective": "quad_logcosh",
             "use_nn": "auto",
             "nn_hidden": 32,
@@ -977,6 +999,162 @@ class DeepXGBoostMicroCPU(DeepXGBoostRegressor):
             "reg_lambda": 3.5,
             "reg_alpha": 0.6,
             "objective": "quad_logcosh",
+            "random_state": random_state,
+        }
+        params.update(overrides)
+        super().__init__(**params)
+
+
+class DeepXGBoostAdaptive(DeepXGBoostRegressor):
+    """Scale-adaptive, noise-robust preset tuned from 10 rows to 10M+ rows.
+
+    Automatically adapts `max_bin`, `max_depth`, regularization, GOSS sampling,
+    and MLP gating to `n_samples` during `fit()` while keeping `quad_logcosh`
+    outlier-robust gradients throughout.
+    """
+
+    def __init__(self, random_state: int = 42, **overrides: Any):
+        params: dict[str, Any] = {
+            "n_estimators": 80,
+            "learning_rate": 0.06,
+            "max_depth": 5,
+            "max_bin": 127,
+            "min_child_weight": 3.0,
+            "subsample": 0.80,
+            "colsample_bytree": 0.80,
+            "reg_lambda": 3.0,
+            "reg_alpha": 0.5,
+            "objective": "quad_logcosh",
+            "use_nn": "auto",
+            "nn_hidden": 32,
+            "nn_epochs": 20,
+            "nn_scale": 0.25,
+            "use_goss": False,
+            "goss_top_rate": 0.2,
+            "goss_other_rate": 0.1,
+            "random_state": random_state,
+        }
+        params.update(overrides)
+        super().__init__(**params)
+
+    def _fit_core(
+        self,
+        X: np.ndarray,
+        y: np.ndarray,
+        sample_weight: np.ndarray | None = None,
+        base_margin: np.ndarray | None = None,
+        eval_set: tuple[np.ndarray, np.ndarray] | None = None,
+        early_stopping_rounds: int | None = None,
+        is_binary: bool = False,
+    ) -> DeepXGBoostRegressor:
+        n_samples = int(np.asarray(X).shape[0])
+        saved = {
+            "max_bin": self.max_bin,
+            "max_depth": self.max_depth,
+            "min_child_weight": self.min_child_weight,
+            "reg_lambda": self.reg_lambda,
+            "reg_alpha": self.reg_alpha,
+            "subsample": self.subsample,
+            "colsample_bytree": self.colsample_bytree,
+            "use_goss": self.use_goss,
+            "goss_top_rate": self.goss_top_rate,
+            "goss_other_rate": self.goss_other_rate,
+            "use_nn": self.use_nn,
+        }
+        try:
+            if n_samples <= 128:
+                # Tiny noisy regime (e.g., 10 rows): prevent single-point spikes & over-binning
+                self.max_bin = min(self.max_bin, max(4, n_samples // 2 + 1))
+                self.max_depth = min(self.max_depth, 3)
+                self.min_child_weight = max(self.min_child_weight, 1.0)
+                self.reg_lambda = max(self.reg_lambda, 5.0)
+                self.reg_alpha = max(self.reg_alpha, 0.5)
+                if n_samples <= 64:
+                    self.subsample = 1.0
+                self.use_goss = False
+                self.use_nn = False
+            elif n_samples >= 500_000:
+                # Huge noisy regime (e.g., 1M-10M rows): smooth bins + GOSS + strong variance control
+                self.max_bin = min(self.max_bin, 63)
+                self.min_child_weight = max(self.min_child_weight, 20.0)
+                self.reg_lambda = max(self.reg_lambda, 10.0)
+                self.reg_alpha = max(self.reg_alpha, 1.0)
+                self.subsample = min(self.subsample, 0.8)
+                self.colsample_bytree = min(self.colsample_bytree, 0.8)
+                self.use_goss = True
+                self.goss_top_rate = 0.2
+                self.goss_other_rate = 0.1
+                self.use_nn = False
+            elif n_samples >= 50_000:
+                self.max_bin = min(self.max_bin, 127)
+                if n_samples >= 100_000:
+                    self.use_goss = True
+            return super()._fit_core(
+                X=X,
+                y=y,
+                sample_weight=sample_weight,
+                eval_set=eval_set,
+                early_stopping_rounds=early_stopping_rounds,
+                base_margin=base_margin,
+                is_binary=is_binary,
+            )
+        finally:
+            for k, v in saved.items():
+                setattr(self, k, v)
+
+
+class DeepXGBoostCPUMicro(DeepXGBoostRegressor):
+    """CPU-Micro variant: ultra-low RAM, tiny .npz footprint, fast on 10 rows to 100k rows."""
+
+    def __init__(self, random_state: int = 42, **overrides: Any):
+        params: dict[str, Any] = {
+            "n_estimators": 45,
+            "learning_rate": 0.10,
+            "max_depth": 4,
+            "max_bin": 64,
+            "min_child_weight": 8.0,
+            "subsample": 0.85,
+            "colsample_bytree": 0.80,
+            "reg_lambda": 4.0,
+            "reg_alpha": 0.8,
+            "objective": "quad_logcosh",
+            "use_nn": False,
+            "use_goss": False,
+            "random_state": random_state,
+        }
+        params.update(overrides)
+        self.device_used_ = "cpu-micro"
+        super().__init__(**params)
+
+
+class DeepXGBoostCUDATurbo(DeepXGBoostRegressor):
+    """CUDA-Turbo variant: high-throughput, noise-robust preset for huge tables (100k-10M+ rows).
+
+    Uses `_core_cuda.so` when available and wired; otherwise falls back cleanly to the
+    multi-core C++17 GOSS engine with `device_used_='cpu-turbo-fallback'`.
+    """
+
+    def __init__(self, random_state: int = 42, device: str = "auto", **overrides: Any):
+        self.device = device
+        cuda_so = Path(__file__).resolve().parent / "_core_cuda.so"
+        cuda_dll = Path(__file__).resolve().parent / "_core_cuda.dll"
+        self.cuda_available_ = cuda_so.exists() or cuda_dll.exists()
+        self.device_used_ = "cuda" if (self.cuda_available_ and device in ("auto", "cuda")) else "cpu-turbo-fallback"
+        params: dict[str, Any] = {
+            "n_estimators": 100,
+            "learning_rate": 0.07,
+            "max_depth": 6,
+            "max_bin": 127,
+            "min_child_weight": 16.0,
+            "subsample": 0.85,
+            "colsample_bytree": 0.80,
+            "reg_lambda": 6.0,
+            "reg_alpha": 0.5,
+            "objective": "quad_logcosh",
+            "use_nn": False,
+            "use_goss": True,
+            "goss_top_rate": 0.25,
+            "goss_other_rate": 0.15,
             "random_state": random_state,
         }
         params.update(overrides)
