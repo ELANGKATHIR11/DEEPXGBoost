@@ -114,11 +114,20 @@ if _LIB_PATH is not None and _LIB_PATH.exists():
         ]
         _lib.predict_multiclass_cpp.restype = None
 
+        if hasattr(_lib, "set_grow_policy_cpp"):
+            _lib.set_grow_policy_cpp.argtypes = [_C_I32, _C_I32]
+            _lib.set_grow_policy_cpp.restype = None
+
         _LIB = _lib
         HAS_CPP = True
     except (OSError, AttributeError):
         _LIB = None
         HAS_CPP = False
+
+
+def set_grow_policy_cpp(policy: int, max_leaves: int = 31) -> None:
+    if _LIB is not None and hasattr(_LIB, "set_grow_policy_cpp"):
+        _LIB.set_grow_policy_cpp(int(policy), int(max_leaves))
 
 
 def pack_bin_edges(bin_edges: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:

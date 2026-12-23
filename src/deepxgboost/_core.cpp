@@ -14,7 +14,9 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <queue>
 #include <random>
 #include <thread>
 #include <vector>
@@ -35,6 +37,9 @@ DXGB_API void* PyInit__core(void) { return nullptr; }
 namespace {
 
 constexpr uint8_t NAN_BIN = 255;
+
+thread_local int32_t g_grow_policy = 0;  // 0=depthwise, 1=symmetric, 2=lossguide
+thread_local int32_t g_max_leaves = 31;
 
 // Dynamic CUDA histogram runtime loader (zero compile-time CUDA dependency).
 struct CudaRuntime {
@@ -773,6 +778,347 @@ struct TreeBuilder {
 
         return node_id;
     }
+
+    // Phase 2A: CatBoost-style Symmetric (Oblivious) Tree Builder
+    // Picks one shared (feature, bin, default_left) split across all active nodes at each depth.
+    void build_symmetric_tree(int32_t n_round_sub, double G_root, double H_root) {
+        struct LevelNode {
+            int32_t node_id;
+            int32_t start;
+            int32_t end;
+            double G;
+            double H;
+            HistBuffer hb;
+        };
+
+        auto init_leaf = [&](double G, double H) -> int32_t {
+            int32_t id = n_nodes++;
+            out_feature[id] = -1;
+            out_threshold[id] = 0.0f;
+            out_left[id] = -1;
+            out_right[id] = -1;
+            out_default_left[id] = 1;
+            out_gain[id] = 0.0f;
+            out_value[id] = calc_leaf_weight(G, H, reg_lambda, reg_alpha);
+            return id;
+        };
+
+        std::vector<LevelNode> level;
+        level.reserve(1 << std::min(max_depth, 10));
+        LevelNode root;
+        root.node_id = init_leaf(G_root, H_root);
+        root.start = 0;
+        root.end = n_round_sub;
+        root.G = G_root;
+        root.H = H_root;
+        build_hist(0, n_round_sub, root.hb);
+        level.push_back(std::move(root));
+
+        for (int32_t d = 0; d < max_depth; ++d) {
+            double best_total_gain = gamma * static_cast<double>(level.size());
+            int32_t best_feat = -1;
+            int32_t best_bin = -1;
+            uint8_t best_def_left = 1;
+
+            for (int32_t cf = 0; cf < n_cand_feats; ++cf) {
+                int32_t off = hist_offsets[cf];
+                int32_t n_bins = hist_offsets[cf + 1] - off;
+                if (n_bins < 2) continue;
+                int32_t f = feat_indices[cf];
+
+                std::vector<double> GL_fin(level.size(), 0.0), HL_fin(level.size(), 0.0);
+                std::vector<double> base_s(level.size(), 0.0);
+                for (size_t k = 0; k < level.size(); ++k) {
+                    base_s[k] = calc_score(level[k].G, level[k].H, reg_lambda, reg_alpha);
+                }
+
+                for (int32_t b = 0; b < n_bins - 1; ++b) {
+                    double gain_r = 0.0;
+                    double gain_l = 0.0;
+                    bool any_nan = false;
+                    for (size_t k = 0; k < level.size(); ++k) {
+                        GL_fin[k] += level[k].hb.G[off + b];
+                        HL_fin[k] += level[k].hb.H[off + b];
+                        double G_nan = level[k].hb.G_nan[cf];
+                        double H_nan = level[k].hb.H_nan[cf];
+                        if (H_nan > 0.0) any_nan = true;
+
+                        double gl_r = GL_fin[k], hl_r = HL_fin[k];
+                        double gr_r = level[k].G - gl_r, hr_r = level[k].H - hl_r;
+                        if (hl_r >= min_child_weight && hr_r >= min_child_weight) {
+                            gain_r += 0.5 * (calc_score(gl_r, hl_r, reg_lambda, reg_alpha) +
+                                             calc_score(gr_r, hr_r, reg_lambda, reg_alpha) - base_s[k]);
+                        }
+                        if (any_nan) {
+                            double gl_l = GL_fin[k] + G_nan, hl_l = HL_fin[k] + H_nan;
+                            double gr_l = level[k].G - gl_l, hr_l = level[k].H - hl_l;
+                            if (hl_l >= min_child_weight && hr_l >= min_child_weight) {
+                                gain_l += 0.5 * (calc_score(gl_l, hl_l, reg_lambda, reg_alpha) +
+                                                 calc_score(gr_l, hr_l, reg_lambda, reg_alpha) - base_s[k]);
+                            }
+                        }
+                    }
+                    if (gain_r > best_total_gain) {
+                        best_total_gain = gain_r;
+                        best_feat = f;
+                        best_bin = b;
+                        best_def_left = 0;
+                    }
+                    if (any_nan && gain_l > best_total_gain) {
+                        best_total_gain = gain_l;
+                        best_feat = f;
+                        best_bin = b;
+                        best_def_left = 1;
+                    }
+                }
+            }
+
+            if (best_feat == -1) break;
+            float thresh = bin_edges[bin_offsets[best_feat] + best_bin];
+            std::vector<LevelNode> next_level;
+            next_level.reserve(level.size() * 2);
+
+            for (auto& ln : level) {
+                int32_t count = ln.end - ln.start;
+                if (count < 2) {
+                    if (train_leaf_out != nullptr) {
+                        for (int32_t p = ln.start; p < ln.end; ++p) train_leaf_out[idx[p]] = out_value[ln.node_id];
+                    }
+                    continue;
+                }
+                if (static_cast<int32_t>(idx_tmp.size()) < count) idx_tmp.resize(count);
+                int32_t l_cnt = 0, r_cnt = 0;
+                double G_l = 0.0, H_l = 0.0, G_r = 0.0, H_r = 0.0;
+                for (int32_t p = ln.start; p < ln.end; ++p) {
+                    int32_t row = idx[p];
+                    uint8_t b = (X_q_T != nullptr)
+                                    ? X_q_T[static_cast<size_t>(best_feat) * n_samples + row]
+                                    : X_q[static_cast<size_t>(row) * n_features + best_feat];
+                    bool go_left = (b == NAN_BIN) ? (best_def_left != 0) : (static_cast<int32_t>(b) <= best_bin);
+                    if (go_left) {
+                        idx_tmp[l_cnt++] = row;
+                        G_l += static_cast<double>(grad[row]);
+                        H_l += static_cast<double>(hess[row]);
+                    } else {
+                        idx_tmp[count - 1 - (r_cnt++)] = row;
+                        G_r += static_cast<double>(grad[row]);
+                        H_r += static_cast<double>(hess[row]);
+                    }
+                }
+                if (l_cnt == 0 || r_cnt == 0) {
+                    if (train_leaf_out != nullptr) {
+                        for (int32_t p = ln.start; p < ln.end; ++p) train_leaf_out[idx[p]] = out_value[ln.node_id];
+                    }
+                    continue;
+                }
+                for (int32_t k = 0; k < l_cnt; ++k) idx[ln.start + k] = idx_tmp[k];
+                for (int32_t k = 0; k < r_cnt; ++k) idx[ln.start + l_cnt + k] = idx_tmp[count - 1 - k];
+                int32_t mid = ln.start + l_cnt;
+
+                out_feature[ln.node_id] = best_feat;
+                out_threshold[ln.node_id] = thresh;
+                out_default_left[ln.node_id] = best_def_left;
+                out_gain[ln.node_id] = static_cast<float>(best_total_gain / static_cast<double>(level.size()));
+
+                LevelNode left_n, right_n;
+                left_n.node_id = init_leaf(G_l, H_l);
+                left_n.start = ln.start; left_n.end = mid; left_n.G = G_l; left_n.H = H_l;
+                right_n.node_id = init_leaf(G_r, H_r);
+                right_n.start = mid; right_n.end = ln.end; right_n.G = G_r; right_n.H = H_r;
+                out_left[ln.node_id] = left_n.node_id;
+                out_right[ln.node_id] = right_n.node_id;
+
+                if (d + 1 < max_depth) {
+                    if (l_cnt <= r_cnt) {
+                        build_hist(ln.start, mid, left_n.hb);
+                        subtract_hist(ln.hb, left_n.hb, right_n.hb);
+                    } else {
+                        build_hist(mid, ln.end, right_n.hb);
+                        subtract_hist(ln.hb, right_n.hb, left_n.hb);
+                    }
+                }
+                next_level.push_back(std::move(left_n));
+                next_level.push_back(std::move(right_n));
+            }
+            level = std::move(next_level);
+            if (level.empty()) break;
+        }
+
+        if (train_leaf_out != nullptr) {
+            for (const auto& ln : level) {
+                float w = out_value[ln.node_id];
+                for (int32_t p = ln.start; p < ln.end; ++p) train_leaf_out[idx[p]] = w;
+            }
+        }
+    }
+
+    // Phase 2B: LightGBM-style Leaf-Wise (Lossguide) Tree Builder
+    // Expands the highest-gain leaf first via a max-heap up to max_leaves.
+    void build_lossguide_tree(int32_t n_round_sub, double G_root, double H_root, int32_t max_leaves) {
+        struct CandLeaf {
+            double gain;
+            int32_t node_id;
+            int32_t start;
+            int32_t end;
+            int32_t depth;
+            int32_t best_feat;
+            int32_t best_bin;
+            uint8_t best_def_left;
+            double G_tot;
+            double H_tot;
+            HistBuffer hb;
+        };
+        struct CandCmp {
+            bool operator()(const std::shared_ptr<CandLeaf>& a, const std::shared_ptr<CandLeaf>& b) const {
+                return a->gain < b->gain;
+            }
+        };
+
+        auto eval_leaf = [&](int32_t node_id, int32_t start, int32_t end, int32_t depth,
+                             double G_tot, double H_tot, HistBuffer&& hb) -> std::shared_ptr<CandLeaf> {
+            auto c = std::make_shared<CandLeaf>();
+            c->node_id = node_id;
+            c->start = start;
+            c->end = end;
+            c->depth = depth;
+            c->G_tot = G_tot;
+            c->H_tot = H_tot;
+            c->hb = std::move(hb);
+            c->gain = gamma;
+            c->best_feat = -1;
+            c->best_bin = -1;
+            c->best_def_left = 1;
+            if (depth >= max_depth || (end - start) < 2 || H_tot < 2.0 * min_child_weight || c->hb.G.empty()) return c;
+
+            double base_score = calc_score(G_tot, H_tot, reg_lambda, reg_alpha);
+            for (int32_t cf = 0; cf < n_cand_feats; ++cf) {
+                int32_t off = hist_offsets[cf];
+                int32_t n_bins = hist_offsets[cf + 1] - off;
+                if (n_bins < 2) continue;
+                double G_nan = c->hb.G_nan[cf], H_nan = c->hb.H_nan[cf];
+                bool has_nan = H_nan > 0.0;
+                double GL_fin = 0.0, HL_fin = 0.0;
+                int32_t f = feat_indices[cf];
+                for (int32_t b = 0; b < n_bins - 1; ++b) {
+                    GL_fin += c->hb.G[off + b];
+                    HL_fin += c->hb.H[off + b];
+                    double hl_r = HL_fin, hr_r = H_tot - hl_r;
+                    if (hl_r >= min_child_weight && hr_r >= min_child_weight) {
+                        double gl_r = GL_fin, gr_r = G_tot - gl_r;
+                        double g_r = 0.5 * (calc_score(gl_r, hl_r, reg_lambda, reg_alpha) +
+                                            calc_score(gr_r, hr_r, reg_lambda, reg_alpha) - base_score);
+                        if (g_r > c->gain) {
+                            c->gain = g_r; c->best_feat = f; c->best_bin = b; c->best_def_left = 0;
+                        }
+                    }
+                    if (has_nan) {
+                        double hl_l = HL_fin + H_nan, hr_l = H_tot - hl_l;
+                        if (hl_l >= min_child_weight && hr_l >= min_child_weight) {
+                            double gl_l = GL_fin + G_nan, gr_l = G_tot - gl_l;
+                            double g_l = 0.5 * (calc_score(gl_l, hl_l, reg_lambda, reg_alpha) +
+                                                calc_score(gr_l, hr_l, reg_lambda, reg_alpha) - base_score);
+                            if (g_l > c->gain) {
+                                c->gain = g_l; c->best_feat = f; c->best_bin = b; c->best_def_left = 1;
+                            }
+                        }
+                    }
+                }
+            }
+            return c;
+        };
+
+        auto init_leaf = [&](double G, double H) -> int32_t {
+            int32_t id = n_nodes++;
+            out_feature[id] = -1;
+            out_threshold[id] = 0.0f;
+            out_left[id] = -1;
+            out_right[id] = -1;
+            out_default_left[id] = 1;
+            out_gain[id] = 0.0f;
+            out_value[id] = calc_leaf_weight(G, H, reg_lambda, reg_alpha);
+            return id;
+        };
+
+        std::priority_queue<std::shared_ptr<CandLeaf>, std::vector<std::shared_ptr<CandLeaf>>, CandCmp> pq;
+        std::vector<std::shared_ptr<CandLeaf>> final_leaves;
+
+        int32_t root_id = init_leaf(G_root, H_root);
+        HistBuffer root_hb;
+        build_hist(0, n_round_sub, root_hb);
+        auto rc = eval_leaf(root_id, 0, n_round_sub, 0, G_root, H_root, std::move(root_hb));
+        if (rc->best_feat != -1) pq.push(rc);
+        else final_leaves.push_back(rc);
+
+        int32_t n_leaves = 1;
+        while (!pq.empty() && n_leaves < max_leaves) {
+            auto top = pq.top();
+            pq.pop();
+            int32_t count = top->end - top->start;
+            if (static_cast<int32_t>(idx_tmp.size()) < count) idx_tmp.resize(count);
+            int32_t l_cnt = 0, r_cnt = 0;
+            double G_l = 0.0, H_l = 0.0, G_r = 0.0, H_r = 0.0;
+            for (int32_t p = top->start; p < top->end; ++p) {
+                int32_t row = idx[p];
+                uint8_t b = (X_q_T != nullptr)
+                                ? X_q_T[static_cast<size_t>(top->best_feat) * n_samples + row]
+                                : X_q[static_cast<size_t>(row) * n_features + top->best_feat];
+                bool go_left = (b == NAN_BIN) ? (top->best_def_left != 0) : (static_cast<int32_t>(b) <= top->best_bin);
+                if (go_left) {
+                    idx_tmp[l_cnt++] = row;
+                    G_l += static_cast<double>(grad[row]);
+                    H_l += static_cast<double>(hess[row]);
+                } else {
+                    idx_tmp[count - 1 - (r_cnt++)] = row;
+                    G_r += static_cast<double>(grad[row]);
+                    H_r += static_cast<double>(hess[row]);
+                }
+            }
+            if (l_cnt == 0 || r_cnt == 0) {
+                final_leaves.push_back(top);
+                continue;
+            }
+            for (int32_t k = 0; k < l_cnt; ++k) idx[top->start + k] = idx_tmp[k];
+            for (int32_t k = 0; k < r_cnt; ++k) idx[top->start + l_cnt + k] = idx_tmp[count - 1 - k];
+            int32_t mid = top->start + l_cnt;
+
+            out_feature[top->node_id] = top->best_feat;
+            out_threshold[top->node_id] = bin_edges[bin_offsets[top->best_feat] + top->best_bin];
+            out_default_left[top->node_id] = top->best_def_left;
+            out_gain[top->node_id] = static_cast<float>(top->gain);
+
+            int32_t lid = init_leaf(G_l, H_l);
+            int32_t rid = init_leaf(G_r, H_r);
+            out_left[top->node_id] = lid;
+            out_right[top->node_id] = rid;
+            ++n_leaves;
+
+            HistBuffer h_l, h_r;
+            if (top->depth + 1 < max_depth && n_leaves < max_leaves) {
+                if (l_cnt <= r_cnt) {
+                    build_hist(top->start, mid, h_l);
+                    subtract_hist(top->hb, h_l, h_r);
+                } else {
+                    build_hist(mid, top->end, h_r);
+                    subtract_hist(top->hb, h_r, h_l);
+                }
+            }
+            auto lc = eval_leaf(lid, top->start, mid, top->depth + 1, G_l, H_l, std::move(h_l));
+            auto rch = eval_leaf(rid, mid, top->end, top->depth + 1, G_r, H_r, std::move(h_r));
+            if (lc->best_feat != -1) pq.push(lc); else final_leaves.push_back(lc);
+            if (rch->best_feat != -1) pq.push(rch); else final_leaves.push_back(rch);
+        }
+
+        while (!pq.empty()) {
+            final_leaves.push_back(pq.top());
+            pq.pop();
+        }
+        if (train_leaf_out != nullptr) {
+            for (const auto& lf : final_leaves) {
+                float w = out_value[lf->node_id];
+                for (int32_t p = lf->start; p < lf->end; ++p) train_leaf_out[idx[p]] = w;
+            }
+        }
+    }
 };
 
 inline void predict_single_row_add(
@@ -1029,6 +1375,11 @@ DXGB_API void predict_ensemble_cpp(
     }
 }
 
+DXGB_API void set_grow_policy_cpp(int32_t policy, int32_t max_leaves) {
+    g_grow_policy = policy;
+    g_max_leaves = (max_leaves >= 2) ? max_leaves : 31;
+}
+
 DXGB_API int32_t fit_ensemble_cpp(
     const float* X,
     const uint8_t* X_q,
@@ -1224,7 +1575,13 @@ DXGB_API int32_t fit_ensemble_cpp(
             G_root += static_cast<double>(grad[tb.idx[i]]);
             H_root += static_cast<double>(hess[tb.idx[i]]);
         }
-        tb.build_node(0, n_round_sub, 0, nullptr, G_root, H_root);
+        if (g_grow_policy == 1) {
+            tb.build_symmetric_tree(n_round_sub, G_root, H_root);
+        } else if (g_grow_policy == 2) {
+            tb.build_lossguide_tree(n_round_sub, G_root, H_root, g_max_leaves);
+        } else {
+            tb.build_node(0, n_round_sub, 0, nullptr, G_root, H_root);
+        }
         int32_t n_nodes = tb.n_nodes;
 
         // Predict out-of-bag rows only

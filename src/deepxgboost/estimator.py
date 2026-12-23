@@ -16,6 +16,7 @@ from ._cpp_backend import (
     predict_ensemble_cpp,
     predict_mlp_cpp,
     predict_multiclass_cpp,
+    set_grow_policy_cpp,
 )
 from .objectives import (
     BaseObjective,
@@ -117,6 +118,8 @@ class DeepXGBoostRegressor:
         "goss_top_rate",
         "goss_other_rate",
         "monotone_constraints",
+        "grow_policy",
+        "max_leaves",
         "random_state",
     )
 
@@ -145,6 +148,8 @@ class DeepXGBoostRegressor:
         goss_top_rate: float = 0.2,
         goss_other_rate: float = 0.1,
         monotone_constraints: tuple[int, ...] | list[int] | None = None,
+        grow_policy: Literal["depthwise", "symmetric", "lossguide"] = "depthwise",
+        max_leaves: int = 31,
         random_state: int = 42,
     ):
         self.n_estimators = int(n_estimators)
@@ -170,6 +175,8 @@ class DeepXGBoostRegressor:
         self.goss_top_rate = float(goss_top_rate)
         self.goss_other_rate = float(goss_other_rate)
         self.monotone_constraints = monotone_constraints
+        self.grow_policy = grow_policy
+        self.max_leaves = int(max_leaves)
         self.random_state = int(random_state)
         self._validate_params()
 
@@ -325,6 +332,8 @@ class DeepXGBoostRegressor:
         # Full C++ boosting loop for built-in objectives (zero Python loop overhead)
         if HAS_CPP and not isinstance(self.objective, BaseObjective) and self.max_depth <= 20:
             obj_map = {"quad_logcosh": 0, "mse": 1, "binary_logloss": 2}
+            gp_map = {"depthwise": 0, "symmetric": 1, "lossguide": 2}
+            set_grow_policy_cpp(gp_map.get(self.grow_policy, 0), self.max_leaves)
             offsets, feat, thresh, left, right, val, dl, gain, evals, best_it = fit_ensemble_cpp(
                 X=X32,
                 X_q=X_q,
