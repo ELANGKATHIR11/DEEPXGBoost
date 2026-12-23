@@ -7,6 +7,8 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial import cKDTree
 
+from ._cpp_backend import HAS_CPP, ordered_target_encode_cpp
+
 EARTH_RADIUS_KM = 6371.0088
 
 
@@ -228,4 +230,77 @@ class HierarchicalEBEncoder:
         enc._tot_w = tot_w
         enc._tot_wy = tot_wy
         enc._fallback = float(fallback)
+        return enc
+
+
+class OrderedTargetEncoder:
+    """CatBoost-style Ordered Target Statistics (OTS) encoder backed by C++17.
+
+    Eliminates target leakage during training by encoding each sample using only
+    preceding samples in a random permutation, with O(N) single-pass C++ execution.
+    """
+
+    def __init__(self, a0: float = 5.0, seed: int = 42):
+        if a0 <= 0.0:
+            raise ValueError(f"a0 must be > 0, got {a0}")
+        self.a0 = float(a0)
+        self.seed = int(seed)
+        self.prior_: float = 0.0
+        self.mapping_: dict[str, float] = {}
+
+    def fit_transform(self, col: np.ndarray, y: np.ndarray) -> np.ndarray:
+        col_str = np.asarray(col, dtype=str)
+        y32 = np.asarray(y, dtype=np.float32)
+        if len(col_str) == 0:
+            self.prior_ = 0.0
+            self.mapping_ = {}
+            return np.empty(0, dtype=np.float32)
+        self.prior_ = float(np.mean(y32))
+        uniq, inv = np.unique(col_str, return_inverse=True)
+        cat_ids = inv.astype(np.int32)
+        n_cats = len(uniq)
+
+        if HAS_CPP:
+            out_tr, cat_enc = ordered_target_encode_cpp(
+                cat_ids=cat_ids, y=y32, n_cats=n_cats, prior=self.prior_, a0=self.a0, seed=self.seed
+            )
+            self.mapping_ = {str(k): float(v) for k, v in zip(uniq, cat_enc, strict=True)}
+            return out_tr
+
+        rng = np.random.default_rng(self.seed)
+        perm = rng.permutation(len(col_str))
+        sum_y = np.zeros(n_cats, dtype=np.float64)
+        cnt_y = np.zeros(n_cats, dtype=np.int32)
+        out = np.empty(len(col_str), dtype=np.float32)
+        for row in perm:
+            c = int(cat_ids[row])
+            out[row] = np.float32((sum_y[c] + self.a0 * self.prior_) / (cnt_y[c] + self.a0))
+            sum_y[c] += float(y32[row])
+            cnt_y[c] += 1
+        cat_enc = ((sum_y + self.a0 * self.prior_) / (cnt_y + self.a0)).astype(np.float32)
+        self.mapping_ = {str(k): float(v) for k, v in zip(uniq, cat_enc, strict=True)}
+        return out
+
+    def transform(self, col: np.ndarray) -> np.ndarray:
+        col_str = np.asarray(col, dtype=str)
+        return np.array([self.mapping_.get(str(v), self.prior_) for v in col_str], dtype=np.float32)
+
+    def save(self, path: str | Path) -> None:
+        keys = np.array(list(self.mapping_.keys()), dtype=str)
+        vals = np.array(list(self.mapping_.values()), dtype=np.float32)
+        np.savez_compressed(
+            path,
+            a0=np.array([self.a0], dtype=np.float32),
+            seed=np.array([self.seed], dtype=np.int32),
+            prior=np.array([self.prior_], dtype=np.float32),
+            keys=keys,
+            values=vals,
+        )
+
+    @classmethod
+    def load(cls, path: str | Path) -> OrderedTargetEncoder:
+        with np.load(path, allow_pickle=False) as data:
+            enc = cls(a0=float(data["a0"][0]), seed=int(data["seed"][0]))
+            enc.prior_ = float(data["prior"][0])
+            enc.mapping_ = {str(k): float(v) for k, v in zip(data["keys"], data["values"], strict=True)}
         return enc

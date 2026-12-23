@@ -18,7 +18,7 @@ DBoostRegressor = DeepXGBoostRegressor
 DBoostClassifier = DeepXGBoostClassifier
 DBoostTurbo = DeepXGBoostTurbo
 DBoostMicroCPU = DeepXGBoostMicroCPU
-from .features import HierarchicalEBEncoder, YukawaSpatialEncoder
+from .features import HierarchicalEBEncoder, OrderedTargetEncoder, YukawaSpatialEncoder
 from .objectives import (
     BaseObjective,
     BinaryLogLossObjective,
@@ -47,5 +47,6 @@ __all__ = [
     "HierarchicalEBEncoder",
     "HybridQuadLogCoshObjective",
     "MSEObjective",
+    "OrderedTargetEncoder",
     "YukawaSpatialEncoder",
 ]

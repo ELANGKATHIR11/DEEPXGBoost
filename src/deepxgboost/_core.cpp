@@ -2367,3 +2367,56 @@ DXGB_API void acob_pilot_eval_cpp(
         *out_certified = 1;
     }
 }
+
+// ============================================================================
+// Phase 3: CatBoost-style Ordered Target Statistics (OTS) in O(N) C++17
+// ============================================================================
+// Computes leak-free prefix target encoding over a random permutation sigma:
+//   OTS[i] = (sum_{k: sigma(k) < sigma(i), cat(k)==cat(i)} y_k + a0 * prior) / (cnt + a0)
+// Also writes full-data posterior statistics into out_cat_enc[n_cats] for inference.
+
+DXGB_API void ordered_target_encode_cpp(
+    const int32_t* cat_ids,  // [n_samples], values in [0, n_cats - 1] or < 0 for missing
+    const float* y,          // [n_samples]
+    int32_t n_samples,
+    int32_t n_cats,
+    float prior,
+    float a0,
+    uint64_t seed,
+    float* out_train_enc,    // [n_samples]
+    float* out_cat_enc       // [n_cats] (nullable)
+) {
+    if (n_samples <= 0) return;
+    const double d_prior = static_cast<double>(prior);
+    const double d_a0 = static_cast<double>(a0);
+
+    std::vector<int32_t> perm(n_samples);
+    for (int32_t i = 0; i < n_samples; ++i) perm[i] = i;
+    std::mt19937_64 rng(seed);
+    std::shuffle(perm.begin(), perm.end(), rng);
+
+    std::vector<double> sum_y(static_cast<size_t>(std::max(1, n_cats)), 0.0);
+    std::vector<int32_t> cnt_y(static_cast<size_t>(std::max(1, n_cats)), 0);
+
+    for (int32_t step = 0; step < n_samples; ++step) {
+        int32_t row = perm[step];
+        int32_t c = cat_ids[row];
+        if (c >= 0 && c < n_cats) {
+            out_train_enc[row] = static_cast<float>(
+                (sum_y[c] + d_a0 * d_prior) / (static_cast<double>(cnt_y[c]) + d_a0)
+            );
+            sum_y[c] += static_cast<double>(y[row]);
+            cnt_y[c] += 1;
+        } else {
+            out_train_enc[row] = prior;
+        }
+    }
+
+    if (out_cat_enc != nullptr && n_cats > 0) {
+        for (int32_t c = 0; c < n_cats; ++c) {
+            out_cat_enc[c] = static_cast<float>(
+                (sum_y[c] + d_a0 * d_prior) / (static_cast<double>(cnt_y[c]) + d_a0)
+            );
+        }
+    }
+}

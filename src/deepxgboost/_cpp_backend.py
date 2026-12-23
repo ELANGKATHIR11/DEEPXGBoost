@@ -118,6 +118,12 @@ if _LIB_PATH is not None and _LIB_PATH.exists():
             _lib.set_grow_policy_cpp.argtypes = [_C_I32, _C_I32]
             _lib.set_grow_policy_cpp.restype = None
 
+        if hasattr(_lib, "ordered_target_encode_cpp"):
+            _lib.ordered_target_encode_cpp.argtypes = [
+                _C_VOID_P, _C_VOID_P, _C_I32, _C_I32, _C_F32, _C_F32, _C_U64, _C_VOID_P, _C_VOID_P,
+            ]
+            _lib.ordered_target_encode_cpp.restype = None
+
         _LIB = _lib
         HAS_CPP = True
     except (OSError, AttributeError):
@@ -128,6 +134,34 @@ if _LIB_PATH is not None and _LIB_PATH.exists():
 def set_grow_policy_cpp(policy: int, max_leaves: int = 31) -> None:
     if _LIB is not None and hasattr(_LIB, "set_grow_policy_cpp"):
         _LIB.set_grow_policy_cpp(int(policy), int(max_leaves))
+
+
+def ordered_target_encode_cpp(
+    cat_ids: np.ndarray,
+    y: np.ndarray,
+    n_cats: int,
+    prior: float,
+    a0: float = 5.0,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray]:
+    assert _LIB is not None
+    c_arr = np.ascontiguousarray(cat_ids, dtype=np.int32)
+    y_arr = np.ascontiguousarray(y, dtype=np.float32)
+    n_samples = len(c_arr)
+    out_tr = np.empty(n_samples, dtype=np.float32)
+    out_cat = np.empty(max(1, n_cats), dtype=np.float32)
+    _LIB.ordered_target_encode_cpp(
+        c_arr.ctypes.data,
+        y_arr.ctypes.data,
+        n_samples,
+        int(n_cats),
+        float(prior),
+        float(a0),
+        int(seed),
+        out_tr.ctypes.data,
+        out_cat.ctypes.data,
+    )
+    return out_tr, out_cat[:n_cats]
 
 
 def pack_bin_edges(bin_edges: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
