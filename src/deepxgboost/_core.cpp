@@ -45,11 +45,13 @@ thread_local int32_t g_max_leaves = 31;
 struct CudaRuntime {
     using FnCount = int32_t (*)();
     using FnCreate = void* (*)(const uint8_t*, int32_t, int32_t, const int32_t*, int32_t);
+    using FnUpdateGH = int32_t (*)(void*, const float*, const float*);
     using FnBuild = int32_t (*)(void*, const int32_t*, int32_t, const float*, const float*, double*, double*, double*, double*);
     using FnDestroy = void (*)(void*);
 
     FnCount device_count = nullptr;
     FnCreate create_ctx = nullptr;
+    FnUpdateGH update_grad_hess = nullptr;
     FnBuild build_hist = nullptr;
     FnDestroy destroy_ctx = nullptr;
     bool ready = false;
@@ -60,6 +62,7 @@ struct CudaRuntime {
         if (h) {
             device_count = reinterpret_cast<FnCount>(GetProcAddress(h, "cuda_device_count"));
             create_ctx = reinterpret_cast<FnCreate>(GetProcAddress(h, "cuda_create_ctx"));
+            update_grad_hess = reinterpret_cast<FnUpdateGH>(GetProcAddress(h, "cuda_update_grad_hess"));
             build_hist = reinterpret_cast<FnBuild>(GetProcAddress(h, "cuda_build_hist"));
             destroy_ctx = reinterpret_cast<FnDestroy>(GetProcAddress(h, "cuda_destroy_ctx"));
         }
@@ -69,6 +72,7 @@ struct CudaRuntime {
         if (h) {
             device_count = reinterpret_cast<FnCount>(dlsym(h, "cuda_device_count"));
             create_ctx = reinterpret_cast<FnCreate>(dlsym(h, "cuda_create_ctx"));
+            update_grad_hess = reinterpret_cast<FnUpdateGH>(dlsym(h, "cuda_update_grad_hess"));
             build_hist = reinterpret_cast<FnBuild>(dlsym(h, "cuda_build_hist"));
             destroy_ctx = reinterpret_cast<FnDestroy>(dlsym(h, "cuda_destroy_ctx"));
         }
@@ -341,8 +345,10 @@ struct TreeBuilder {
 
         int32_t count = end - start;
         if (cuda_ctx != nullptr && count >= 16384 && n_cand_feats == n_features) {
+            const float* g_ptr = (global_cuda().update_grad_hess != nullptr) ? nullptr : grad;
+            const float* h_ptr = (global_cuda().update_grad_hess != nullptr) ? nullptr : hess;
             if (global_cuda().build_hist(
-                    cuda_ctx, idx.data() + start, count, grad, hess,
+                    cuda_ctx, idx.data() + start, count, g_ptr, h_ptr,
                     hb.G.data(), hb.H.data(), hb.G_nan.data(), hb.H_nan.data()) == 0) {
                 return;
             }
@@ -1492,6 +1498,9 @@ DXGB_API int32_t fit_ensemble_cpp(
 
     for (int32_t t = 0; t < n_estimators; ++t) {
         compute_grad_hess(obj_type, alpha, logcosh_gamma, y, preds, sample_weight, n_samples, grad.data(), hess.data());
+        if (cuda_ctx != nullptr && global_cuda().update_grad_hess != nullptr) {
+            global_cuda().update_grad_hess(cuda_ctx, grad.data(), hess.data());
+        }
 
         // Fast xorshift64* partial Fisher-Yates shuffle for row & column subsampling
         auto fast_next = [&rng]() -> uint64_t {

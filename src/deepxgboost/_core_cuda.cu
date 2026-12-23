@@ -191,12 +191,26 @@ DXGB_CUDA_API void* cuda_create_ctx(
     return ctx;
 }
 
+DXGB_CUDA_API int32_t cuda_update_grad_hess(
+    void* handle,
+    const float* h_grad,
+    const float* h_hess
+) {
+    if (handle == nullptr || h_grad == nullptr || h_hess == nullptr) return -1;
+    auto* ctx = static_cast<CudaHistCtx*>(handle);
+    if (cudaMemcpy(ctx->d_grad, h_grad, static_cast<size_t>(ctx->n_samples) * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(ctx->d_hess, h_hess, static_cast<size_t>(ctx->n_samples) * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        return -2;
+    }
+    return 0;
+}
+
 DXGB_CUDA_API int32_t cuda_build_hist(
     void* handle,
     const int32_t* h_row_idx,
     int32_t n_sub,
-    const float* h_grad,
-    const float* h_hess,
+    const float* h_grad,   // nullable: if nullptr, reuses device grad/hess from cuda_update_grad_hess
+    const float* h_hess,   // nullable
     double* h_out_G,
     double* h_out_H,
     double* h_out_G_nan,
@@ -206,8 +220,10 @@ DXGB_CUDA_API int32_t cuda_build_hist(
     auto* ctx = static_cast<CudaHistCtx*>(handle);
 
     cudaMemcpy(ctx->d_row_idx, h_row_idx, static_cast<size_t>(n_sub) * sizeof(int32_t), cudaMemcpyHostToDevice);
-    cudaMemcpy(ctx->d_grad, h_grad, static_cast<size_t>(ctx->n_samples) * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(ctx->d_hess, h_hess, static_cast<size_t>(ctx->n_samples) * sizeof(float), cudaMemcpyHostToDevice);
+    if (h_grad != nullptr && h_hess != nullptr) {
+        cudaMemcpy(ctx->d_grad, h_grad, static_cast<size_t>(ctx->n_samples) * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(ctx->d_hess, h_hess, static_cast<size_t>(ctx->n_samples) * sizeof(float), cudaMemcpyHostToDevice);
+    }
 
     cudaMemset(ctx->d_G, 0, static_cast<size_t>(ctx->total_bins) * sizeof(double));
     cudaMemset(ctx->d_H, 0, static_cast<size_t>(ctx->total_bins) * sizeof(double));
